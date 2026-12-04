@@ -1,0 +1,186 @@
+/*
+ * oFono binder plugin extension for Samsung SLSI (Shannon) modems
+ *
+ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ */
+
+#include "slsi_slot.h"
+#include "slsi_ims.h"
+
+#include <binder_ext_ims.h>
+#include <binder_ext_slot_impl.h>
+
+#include <ofono/watch.h>
+
+#include <gutil_log.h>
+
+#include <string.h>
+
+typedef BinderExtSlotClass SlsiSlotClass;
+typedef struct slsi_slot {
+    BinderExtSlot parent;
+    BinderExtIms* ims;
+    struct ofono_watch* watch;
+    gulong watch_id;
+} SlsiSlot;
+
+GType slsi_slot_get_type(void) G_GNUC_INTERNAL;
+G_DEFINE_TYPE(SlsiSlot, slsi_slot, BINDER_EXT_TYPE_SLOT)
+
+#define THIS_TYPE slsi_slot_get_type()
+#define THIS(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, THIS_TYPE, SlsiSlot)
+#define PARENT_CLASS slsi_slot_parent_class
+
+static
+void
+slsi_slot_terminate(
+    SlsiSlot* self)
+{
+    if (self->watch) {
+        ofono_watch_remove_handler(self->watch, self->watch_id);
+        ofono_watch_unref(self->watch);
+        self->watch = NULL;
+        self->watch_id = 0;
+    }
+    if (self->ims) {
+        binder_ext_ims_unref(self->ims);
+        self->ims = NULL;
+    }
+}
+
+/* The modem's IMS stack starts once the SIM's been read */
+static
+void
+slsi_slot_imsi_changed(
+    struct ofono_watch* watch,
+    void* user_data)
+{
+    SlsiSlot* self = THIS(user_data);
+
+    if (self->ims) {
+        slsi_ims_set_sim_ready(self->ims, watch->imsi != NULL);
+    }
+}
+
+static
+gpointer
+slsi_slot_get_interface(
+    BinderExtSlot* slot,
+    GType iface)
+{
+    SlsiSlot* self = THIS(slot);
+
+    if (iface == BINDER_EXT_TYPE_IMS) {
+        return self->ims;
+    } else {
+        return BINDER_EXT_SLOT_CLASS(PARENT_CLASS)->get_interface(slot, iface);
+    }
+}
+
+static
+void
+slsi_slot_shutdown(
+    BinderExtSlot* slot)
+{
+    slsi_slot_terminate(THIS(slot));
+    BINDER_EXT_SLOT_CLASS(PARENT_CLASS)->shutdown(slot);
+}
+
+static
+const char*
+slsi_slot_param(
+    GHashTable* params,
+    const char* key)
+{
+    const char* value = params ? g_hash_table_lookup(params, key) : NULL;
+
+    return (value && value[0]) ? value : NULL;
+}
+
+BinderExtSlot*
+slsi_slot_new(
+    SlsiRadioExt* ext,
+    RadioInstance* radio,
+    GHashTable* params)
+{
+    SlsiSlot* self = g_object_new(THIS_TYPE, NULL);
+    const char* menu = slsi_slot_param(params, "hiddenMenu");
+    char* prefix = g_strdup_printf("slsi%d", radio->slot_index);
+    char* ua = NULL;
+    SlsiImsConfig config;
+
+    memset(&config, 0, sizeof(config));
+    if (menu && !g_ascii_strcasecmp(menu, "stock")) {
+        config.stock_menu = TRUE;
+    } else if (menu && g_ascii_strcasecmp(menu, "minimal")) {
+        GWARN("%s: unknown hiddenMenu %s", prefix, menu);
+    }
+    config.manufacturer = slsi_slot_param(params, "manufacturer");
+    config.model = slsi_slot_param(params, "model");
+    config.build = slsi_slot_param(params, "build");
+    config.product = slsi_slot_param(params, "product");
+    config.os_version = slsi_slot_param(params, "os");
+    config.user_agent = slsi_slot_param(params, "userAgent");
+    if (!config.product) {
+        config.product = "LuneOS";
+    }
+    if (!config.os_version) {
+        config.os_version = "Linux";
+    }
+    if (!config.user_agent) {
+        /* As omamobile's: "Google Pixel 7 Pro / Omarchy Mobile" */
+        config.user_agent = ua = (config.manufacturer && config.model) ?
+            g_strdup_printf("%s %s / LuneOS", config.manufacturer,
+                config.model) : g_strdup("LuneOS");
+    }
+
+    self->ims = slsi_ims_new(ext, radio->slot_index, &config, prefix);
+    if (radio->modem) {
+        self->watch = ofono_watch_new(radio->modem);
+        self->watch_id = ofono_watch_add_imsi_changed_handler(self->watch,
+            slsi_slot_imsi_changed, self);
+        slsi_slot_imsi_changed(self->watch, self);
+    } else {
+        /* Nothing to tell when the SIM is ready: assume it is */
+        GWARN("%s: no modem path, not waiting for the SIM", prefix);
+        slsi_ims_set_sim_ready(self->ims, TRUE);
+    }
+    g_free(ua);
+    g_free(prefix);
+    return &self->parent;
+}
+
+static
+void
+slsi_slot_finalize(
+    GObject* object)
+{
+    slsi_slot_terminate(THIS(object));
+    G_OBJECT_CLASS(PARENT_CLASS)->finalize(object);
+}
+
+static
+void
+slsi_slot_init(
+    SlsiSlot* self)
+{
+}
+
+static
+void
+slsi_slot_class_init(
+    SlsiSlotClass* klass)
+{
+    klass->get_interface = slsi_slot_get_interface;
+    klass->shutdown = slsi_slot_shutdown;
+    G_OBJECT_CLASS(klass)->finalize = slsi_slot_finalize;
+}

@@ -1,0 +1,64 @@
+/*
+ * oFono binder plugin extension for Samsung SLSI (Shannon) modems
+ *
+ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ */
+
+#ifndef SLSI_IDS_H
+#define SLSI_IDS_H
+
+/*
+ * rild's message ids on radioExternal, as Shannon's IMS service names them
+ * (its ImsRilHelper.RilMessageId). Only those used here.
+ */
+
+typedef enum slsi_req {
+    SLSI_REQ_GET_IMS_SUPPORT_SERVICE = 37,
+    SLSI_REQ_SET_IMS_REGISTRATION_STATE = 48,
+    SLSI_REQ_AIMS_DIAL = 100,
+    SLSI_REQ_AIMS_ANSWER = 101,
+    SLSI_REQ_AIMS_HANGUP = 102,
+    SLSI_REQ_AIMS_DEREGISTRATION = 103,
+    SLSI_REQ_AIMS_HIDDEN_MENU = 104,
+    SLSI_REQ_AIMS_ADD_PDN_INFO = 105,
+    SLSI_REQ_AIMS_CALL_MANAGE = 106,
+    SLSI_REQ_AIMS_SEND_DTMF = 107,
+    SLSI_REQ_AIMS_SET_FRAME_TIME = 108,
+    SLSI_REQ_AIMS_SEND_SMS = 121,
+    SLSI_REQ_AIMS_SEND_EXPECT_MORE = 122,
+    SLSI_REQ_AIMS_SEND_SMS_ACK = 123,
+    SLSI_REQ_AIMS_SEND_ACK_INCOMING_SMS = 124,
+    SLSI_REQ_AIMS_MEDIA_STATE_IND = 135,
+    SLSI_REQ_AIMS_DEL_PDN_INFO = 136,
+    SLSI_REQ_AIMS_STACK_START_REQ = 137,
+    SLSI_REQ_AIMS_STACK_STOP_REQ = 138,
+    SLSI_REQ_AIMS_XCAPM_START_REQ = 139,
+    SLSI_REQ_AIMS_XCAPM_STOP_REQ = 140
+} SLSI_REQ;
+
+typedef enum slsi_ind {
+    SLSI_IND_RADIO_STATE_CHANGED = 1002,
+    SLSI_IND_AUDIO_RINGBACK = 2003,
+    SLSI_IND_CP_SILENT_RESET = 2005,
+    SLSI_IND_IMS_SUPPORT_SERVICE = 3005,
+    SLSI_IND_AIMS_CALL_RING = 3010,
+    SLSI_IND_AIMS_CALL_STATUS = 3011,
+    SLSI_IND_AIMS_REGISTRATION = 3012,
+    SLSI_IND_SUPP_SVC_NOTIFICATION = 3015,
+    SLSI_IND_AIMS_NEW_SMS = 3016,
+    SLSI_IND_AIMS_NEW_SMS_STATUS_REPORT = 3017,
+    SLSI_IND_AIMS_CALL_MANAGE = 3023,
+    SLSI_IND_AIMS_DTMF_EVENT = 3031,
+    SLSI_IND_CP_CARRIER_CONFIG_CHANGED = 9000
+} SLSI_IND;
+
+#endif /* SLSI_IDS_H */

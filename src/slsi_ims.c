@@ -1,0 +1,1294 @@
+/*
+ * oFono binder plugin extension for Samsung SLSI (Shannon) modems
+ *
+ * Copyright (C) 2026 Herman van Hazendonk <github.com@herrie.org>
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License version 2 as
+ * published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+ * GNU General Public License for more details.
+ */
+
+#include "slsi_ims.h"
+#include "slsi_ids.h"
+
+#include <binder_ext_ims_impl.h>
+
+#include <gutil_log.h>
+#include <gutil_misc.h>
+
+/*
+ * What Shannon's IMS service does on Android 12 (ShannonIms.apk, its
+ * conn/ImsConnectivityMgr, conn/StackControl and RegistrationAdaptor),
+ * cut down to VoLTE on one cellular PDN:
+ *
+ * 1. When rild's radioExternal is there: AIMS_STACK_STOP_REQ and
+ *    AIMS_XCAPM_STOP_REQ, so that the modem's IMS stack starts clean.
+ * 2. Once the SIM is ready: AIMS_STACK_START_REQ, then
+ *    GET_IMS_SUPPORT_SERVICE. Its answer, and IMS_SUPPORT_SERVICE
+ *    indications after it, say whether the network supports voice over
+ *    PS (VoPS), on which RAT, and whether we're registered on it.
+ * 3. With VoPS on LTE or NR, home or roaming, and registration wanted:
+ *    ask the plugin for the IMS data call.
+ * 4. When it's up with a P-CSCF: AIMS_HIDDEN_MENU (SIP settings and the
+ *    user agent), the OMA-DM AIMS_HIDDEN_MENU, then AIMS_ADD_PDN_INFO with
+ *    the call's addresses, DNS and P-CSCF servers. Without a P-CSCF the
+ *    modem has nowhere to register, and gives up at once: Shannon's
+ *    service doesn't even try, and drops the call.
+ * 5. The modem registers (SIP, IMS-AKA, IPsec) and says how it went with
+ *    AIMS_REGISTRATION; SET_IMS_REGISTRATION_STATE tells it we know.
+ * 6. To deregister: AIMS_DEREGISTRATION, then once the modem says it's
+ *    deregistered (or after 6 s) AIMS_DEL_PDN_INFO and the data call goes.
+ *
+ * A radio that becomes unavailable (a modem reset) and comes back starts
+ * over from 1; so does rild.
+ */
+
+#define RETRY_MIN_MS    (30 * 1000)
+#define RETRY_MAX_MS    (30 * 60 * 1000)
+#define DEREG_MS        (6 * 1000)
+#define STACK_RETRY_MS  (10 * 1000)
+
+/* IMS_SUPPORT_SERVICE: Shannon's conn/RadioAccessTech and reg states */
+#define RAT_LTE         14
+#define RAT_LTE_CA      19
+#define RAT_NR          20
+#define REG_HOME        1
+#define REG_ROAMING     5
+#define REG_CONNECTED   13
+
+/* RADIO_STATE_CHANGED */
+#define RADIO_STATE_UNAVAILABLE 1
+#define RADIO_STATE_ON          10
+
+/* VoLTE, SMS over IP, on mobile data */
+#define OFFERING (SLSI_FEATURE_VOLTE | SLSI_FEATURE_SMSIP | \
+    SLSI_FEATURE_MOBILE_DATA)
+
+typedef enum slsi_stack_state {
+    STACK_NONE,         /* radioExternal isn't there */
+    STACK_RESET,        /* stop it before starting it */
+    STACK_STOPPING,
+    STACK_STOPPED,
+    STACK_STARTING,
+    STACK_STARTED
+} SLSI_STACK_STATE;
+
+typedef enum slsi_pdn_state {
+    PDN_NONE,           /* the modem doesn't know about a PDN */
+    PDN_NO_PCSCF,       /* a call without P-CSCF, not passed on */
+    PDN_SENDING,        /* hidden menus and AIMS_ADD_PDN_INFO under way */
+    PDN_SENT            /* AIMS_ADD_PDN_INFO accepted */
+} SLSI_PDN_STATE;
+
+enum slsi_ims_ext_events {
+    EXT_EVENT_CONNECTED,
+    EXT_EVENT_RADIO_STATE,
+    EXT_EVENT_SUPPORT_SERVICE,
+    EXT_EVENT_REGISTRATION,
+    EXT_EVENT_COUNT
+};
+
+typedef struct slsi_ims_result {
+    guint id;
+    BinderExtImsResultFunc complete;
+    GDestroyNotify destroy;
+    void* user_data;
+} SlsiImsResult;
+
+typedef GObjectClass SlsiImsClass;
+typedef struct slsi_ims {
+    GObject parent;
+    SlsiRadioExt* ext;
+    int slot;
+    char* log_prefix;
+    char* id_strings[6];
+    SlsiImsConfig config;
+    gulong ext_id[EXT_EVENT_COUNT];
+
+    SLSI_STACK_STATE stack;
+    guint stack_req[2];
+    guint stack_retry_id;
+    gboolean radio_unavailable;
+    gboolean sim_ready;
+    gboolean registration_on;
+
+    gboolean have_service;
+    SlsiSupportService service;
+    guint support_req;
+
+    gboolean wanted;
+    gboolean have_call;
+    SlsiPdnInfo pdn;
+    SLSI_PDN_STATE pdn_state;
+    gboolean menu_sent;
+    gboolean oma_dm_sent;
+    guint pdn_req;
+
+    BINDER_EXT_IMS_STATE state;
+    guint features;
+
+    gboolean blocked;
+    guint retry_id;
+    guint retry_ms;
+    guint retry_min_ms;
+    guint retry_max_ms;
+
+    gboolean deregistering;
+    guint dereg_id;
+    guint dereg_ms;
+
+    guint last_result_id;
+    GSList* results;
+    guint results_id;
+} SlsiIms;
+
+static void slsi_ims_iface_init(BinderExtImsInterface* iface);
+GType slsi_ims_get_type(void) G_GNUC_INTERNAL;
+G_DEFINE_TYPE_WITH_CODE(SlsiIms, slsi_ims, G_TYPE_OBJECT,
+G_IMPLEMENT_INTERFACE(BINDER_EXT_TYPE_IMS, slsi_ims_iface_init))
+
+#define THIS_TYPE slsi_ims_get_type()
+#define THIS(obj) G_TYPE_CHECK_INSTANCE_CAST(obj, THIS_TYPE, SlsiIms)
+#define PARENT_CLASS slsi_ims_parent_class
+
+enum slsi_ims_signal {
+    SIGNAL_STATE_CHANGED,
+    SIGNAL_COUNT
+};
+
+#define SIGNAL_STATE_CHANGED_NAME "slsi-ims-state-changed"
+
+static guint slsi_ims_signals[SIGNAL_COUNT] = { 0 };
+
+#define DBG_(self,fmt,args...) GDEBUG("%s" fmt, (self)->log_prefix, ##args)
+#define INFO_(self,fmt,args...) GINFO("%s" fmt, (self)->log_prefix, ##args)
+#define WARN_(self,fmt,args...) GWARN("%s" fmt, (self)->log_prefix, ##args)
+
+static void slsi_ims_update(SlsiIms* self);
+static gboolean slsi_ims_stack_retry(gpointer user_data);
+static void slsi_ims_send_pdn(SlsiIms* self);
+static void slsi_ims_start_pdn(SlsiIms* self);
+
+static
+void
+slsi_ims_emit(
+    SlsiIms* self)
+{
+    g_signal_emit(self, slsi_ims_signals[SIGNAL_STATE_CHANGED], 0);
+}
+
+/* Requests whose answer only gets logged */
+static
+void
+slsi_ims_logged_resp(
+    SlsiRadioExt* ext,
+    int status,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    if (status != SLSI_STATUS_SUCCESS) {
+        GWARN("radioExternal request %s failed: %d",
+            (const char*)user_data, status);
+    }
+}
+
+static
+void
+slsi_ims_send(
+    SlsiIms* self,
+    SLSI_REQ req,
+    const char* name,
+    GBytes* bytes)
+{
+    gsize len;
+    const void* data = g_bytes_get_data(bytes, &len);
+
+    DBG_(self, "%s", name);
+    slsi_radio_ext_request(self->ext, self->slot, req, data, len,
+        slsi_ims_logged_resp, NULL, (void*)name);
+    g_bytes_unref(bytes);
+}
+
+static
+guint
+slsi_ims_request(
+    SlsiIms* self,
+    SLSI_REQ req,
+    GBytes* bytes,
+    SlsiRadioExtResponseFunc func)
+{
+    gsize len;
+    const void* data = g_bytes_get_data(bytes, &len);
+    const guint id = slsi_radio_ext_request(self->ext, self->slot, req,
+        data, len, func, NULL, self);
+
+    g_bytes_unref(bytes);
+    return id;
+}
+
+static
+void
+slsi_ims_cancel(
+    SlsiIms* self,
+    guint* id)
+{
+    if (*id) {
+        slsi_radio_ext_cancel(self->ext, *id);
+        *id = 0;
+    }
+}
+
+/*==========================================================================*
+ * State
+ *==========================================================================*/
+
+static
+void
+slsi_ims_set_state(
+    SlsiIms* self,
+    BINDER_EXT_IMS_STATE state,
+    guint features,
+    gboolean tell_modem)
+{
+    const gboolean was = (self->state == BINDER_EXT_IMS_STATE_REGISTERED);
+    const gboolean is = (state == BINDER_EXT_IMS_STATE_REGISTERED);
+
+    if (self->state != state || self->features != features) {
+        self->state = state;
+        self->features = features;
+        INFO_(self, "IMS %s, features 0x%02x",
+            is ? "registered" :
+            state == BINDER_EXT_IMS_STATE_REGISTERING ? "registering" :
+            "not registered", features);
+        if (was != is && tell_modem) {
+            slsi_ims_send(self, SLSI_REQ_SET_IMS_REGISTRATION_STATE,
+                "SET_IMS_REGISTRATION_STATE",
+                slsi_ims_msg_registration_state(is));
+        }
+        slsi_ims_emit(self);
+    }
+}
+
+static
+gboolean
+slsi_ims_service_ok(
+    SlsiIms* self)
+{
+    const SlsiSupportService* s = &self->service;
+
+    return self->have_service && s->vops == 1 &&
+        (s->rat == RAT_LTE || s->rat == RAT_LTE_CA || s->rat == RAT_NR) &&
+        (s->reg_state == REG_HOME || s->reg_state == REG_ROAMING ||
+         s->reg_state == REG_CONNECTED);
+}
+
+static
+void
+slsi_ims_update_wanted(
+    SlsiIms* self)
+{
+    /*
+     * Once the call is up, it stays as long as we want to be registered:
+     * the network takes it down if it has to.
+     */
+    const gboolean wanted = self->stack == STACK_STARTED &&
+        !self->radio_unavailable && self->sim_ready && !self->blocked &&
+        (self->registration_on || self->deregistering) &&
+        (self->have_call || slsi_ims_service_ok(self));
+
+    if (self->wanted != wanted) {
+        self->wanted = wanted;
+        DBG_(self, "IMS data call %swanted", wanted ? "" : "not ");
+        slsi_ims_emit(self);
+    }
+}
+
+static
+gboolean
+slsi_ims_unblock(
+    gpointer user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->retry_id = 0;
+    self->blocked = FALSE;
+    DBG_(self, "trying again");
+    slsi_ims_update_wanted(self);
+    return G_SOURCE_REMOVE;
+}
+
+/* Drops the data call (wanted goes FALSE) and tries again later */
+static
+void
+slsi_ims_block(
+    SlsiIms* self)
+{
+    if (!self->blocked) {
+        INFO_(self, "trying again in %u ms", self->retry_ms);
+        self->blocked = TRUE;
+        gutil_source_clear(&self->retry_id);
+        self->retry_id = g_timeout_add(self->retry_ms, slsi_ims_unblock,
+            self);
+        self->retry_ms = MIN(self->retry_ms * 2, self->retry_max_ms);
+    }
+    slsi_ims_update_wanted(self);
+}
+
+static
+void
+slsi_ims_unblock_now(
+    SlsiIms* self)
+{
+    gutil_source_clear(&self->retry_id);
+    self->blocked = FALSE;
+    self->retry_ms = self->retry_min_ms;
+}
+
+/* The modem forgets the PDN: AIMS_DEL_PDN_INFO if it knew about it */
+static
+void
+slsi_ims_del_pdn(
+    SlsiIms* self,
+    gboolean by_network)
+{
+    slsi_ims_cancel(self, &self->pdn_req);
+    if (self->pdn_state == PDN_SENT || self->pdn_state == PDN_SENDING) {
+        slsi_ims_send(self, SLSI_REQ_AIMS_DEL_PDN_INFO, "AIMS_DEL_PDN_INFO",
+            slsi_ims_msg_del_pdn_info(by_network));
+    }
+    self->pdn_state = PDN_NONE;
+}
+
+static
+void
+slsi_ims_dereg_done(
+    SlsiIms* self)
+{
+    if (self->deregistering) {
+        DBG_(self, "deregistered");
+        self->deregistering = FALSE;
+        gutil_source_clear(&self->dereg_id);
+        slsi_ims_del_pdn(self, FALSE);
+        slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
+            TRUE);
+        if (self->registration_on && self->have_call) {
+            /* Switched back on meanwhile: register again on this call */
+            slsi_ims_start_pdn(self);
+        }
+        slsi_ims_update_wanted(self);
+    }
+}
+
+static
+gboolean
+slsi_ims_dereg_timeout(
+    gpointer user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    WARN_(self, "no deregistration from the modem");
+    self->dereg_id = 0;
+    slsi_ims_dereg_done(self);
+    return G_SOURCE_REMOVE;
+}
+
+static
+void
+slsi_ims_cancel_all(
+    SlsiIms* self)
+{
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(self->stack_req); i++) {
+        slsi_ims_cancel(self, self->stack_req + i);
+    }
+    slsi_ims_cancel(self, &self->support_req);
+    slsi_ims_cancel(self, &self->pdn_req);
+    gutil_source_clear(&self->stack_retry_id);
+    gutil_source_clear(&self->dereg_id);
+}
+
+/* Everything the modem knew is gone with it (or with rild) */
+static
+void
+slsi_ims_forget(
+    SlsiIms* self)
+{
+    slsi_ims_cancel_all(self);
+    self->deregistering = FALSE;
+    self->pdn_state = PDN_NONE;
+    self->menu_sent = FALSE;
+    self->oma_dm_sent = FALSE;
+    self->have_service = FALSE;
+    slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0, FALSE);
+}
+
+/*==========================================================================*
+ * The modem's IMS stack
+ *==========================================================================*/
+
+static
+void
+slsi_ims_support_service_resp(
+    SlsiRadioExt* ext,
+    int status,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->support_req = 0;
+    if (status != SLSI_STATUS_SUCCESS) {
+        WARN_(self, "GET_IMS_SUPPORT_SERVICE failed: %d", status);
+    } else if (!slsi_ims_msg_parse_support_service_resp(data, len,
+        &self->service)) {
+        WARN_(self, "GET_IMS_SUPPORT_SERVICE: bad answer");
+    } else {
+        self->have_service = TRUE;
+        DBG_(self, "VoPS %u, RAT %u, registration %u", self->service.vops,
+            self->service.rat, self->service.reg_state);
+        slsi_ims_update_wanted(self);
+    }
+}
+
+static
+void
+slsi_ims_stack_started(
+    SlsiRadioExt* ext,
+    int status,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->stack_req[0] = 0;
+    if (status == SLSI_STATUS_DISCONNECTED) {
+        return;
+    } else if (status == SLSI_STATUS_SUCCESS) {
+        INFO_(self, "IMS stack started");
+        self->stack = STACK_STARTED;
+        self->menu_sent = FALSE;
+        self->oma_dm_sent = FALSE;
+        slsi_ims_cancel(self, &self->support_req);
+        self->support_req = slsi_radio_ext_request(self->ext, self->slot,
+            SLSI_REQ_GET_IMS_SUPPORT_SERVICE, NULL, 0,
+            slsi_ims_support_service_resp, NULL, self);
+        if (self->have_call && self->registration_on &&
+            self->pdn_state == PDN_NONE) {
+            /* The call outlived the modem's IMS stack (a modem reset) */
+            INFO_(self, "IMS data call still up, registering on it");
+            slsi_ims_start_pdn(self);
+        }
+        slsi_ims_update_wanted(self);
+    } else {
+        WARN_(self, "AIMS_STACK_START_REQ failed: %d", status);
+        self->stack = STACK_STOPPED;
+        gutil_source_clear(&self->stack_retry_id);
+        self->stack_retry_id = g_timeout_add(STACK_RETRY_MS,
+            slsi_ims_stack_retry, self);
+    }
+}
+
+static
+void
+slsi_ims_stop_done(
+    SlsiIms* self,
+    int status,
+    guint i)
+{
+    self->stack_req[i] = 0;
+    if (status == SLSI_STATUS_DISCONNECTED) {
+        /* slsi_ims_connected() will see to it */
+        return;
+    }
+    /* Whatever it says, the stack isn't running now */
+    if (status != SLSI_STATUS_SUCCESS) {
+        DBG_(self, "stop %u: %d", i, status);
+    }
+    if (!self->stack_req[0] && !self->stack_req[1]) {
+        self->stack = STACK_STOPPED;
+        slsi_ims_update(self);
+    }
+}
+
+static
+void
+slsi_ims_stack_stopped(
+    SlsiRadioExt* ext,
+    int status,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    slsi_ims_stop_done(THIS(user_data), status, 0);
+}
+
+static
+void
+slsi_ims_xcap_stopped(
+    SlsiRadioExt* ext,
+    int status,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    slsi_ims_stop_done(THIS(user_data), status, 1);
+}
+
+static
+void
+slsi_ims_stop_stack(
+    SlsiIms* self,
+    gboolean xcap)
+{
+    self->stack = STACK_STOPPING;
+    self->stack_req[0] = slsi_ims_request(self, SLSI_REQ_AIMS_STACK_STOP_REQ,
+        slsi_ims_msg_stack(FALSE, self->slot), slsi_ims_stack_stopped);
+    if (xcap) {
+        self->stack_req[1] = slsi_ims_request(self,
+            SLSI_REQ_AIMS_XCAPM_STOP_REQ,
+            slsi_ims_msg_stack(FALSE, self->slot), slsi_ims_xcap_stopped);
+    }
+    if (!self->stack_req[0] && !self->stack_req[1]) {
+        /* Couldn't even send them */
+        self->stack = STACK_STOPPED;
+    }
+}
+
+static
+void
+slsi_ims_update_stack(
+    SlsiIms* self)
+{
+    if (self->radio_unavailable) {
+        return;
+    }
+    switch (self->stack) {
+    case STACK_RESET:
+        DBG_(self, "stopping the IMS stack");
+        slsi_ims_stop_stack(self, TRUE);
+        if (self->stack != STACK_STOPPED) {
+            break;
+        }
+        /* fallthrough */
+    case STACK_STOPPED:
+        /* After a failed start, wait for the retry */
+        if (self->sim_ready && !self->stack_retry_id) {
+            DBG_(self, "starting the IMS stack");
+            self->stack = STACK_STARTING;
+            self->stack_req[0] = slsi_ims_request(self,
+                SLSI_REQ_AIMS_STACK_START_REQ,
+                slsi_ims_msg_stack(TRUE, self->slot),
+                slsi_ims_stack_started);
+            if (!self->stack_req[0]) {
+                self->stack = STACK_STOPPED;
+            }
+        }
+        break;
+    case STACK_STARTED:
+        if (!self->sim_ready) {
+            DBG_(self, "no SIM, stopping the IMS stack");
+            slsi_ims_cancel(self, &self->pdn_req);
+            self->pdn_state = PDN_NONE;
+            slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
+                TRUE);
+            slsi_ims_stop_stack(self, FALSE);
+        }
+        break;
+    case STACK_NONE:
+    case STACK_STOPPING:
+    case STACK_STARTING:
+        break;
+    }
+}
+
+static
+void
+slsi_ims_update(
+    SlsiIms* self)
+{
+    slsi_ims_update_stack(self);
+    slsi_ims_update_wanted(self);
+}
+
+static
+gboolean
+slsi_ims_stack_retry(
+    gpointer user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->stack_retry_id = 0;
+    slsi_ims_update(self);
+    return G_SOURCE_REMOVE;
+}
+
+/*==========================================================================*
+ * The PDN
+ *==========================================================================*/
+
+static
+void
+slsi_ims_add_pdn_resp(
+    SlsiRadioExt* ext,
+    int status,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->pdn_req = 0;
+    if (status == SLSI_STATUS_DISCONNECTED) {
+        return;
+    } else if (status == SLSI_STATUS_SUCCESS) {
+        DBG_(self, "AIMS_ADD_PDN_INFO accepted");
+        self->pdn_state = PDN_SENT;
+    } else {
+        /* Shannon's service releases the PDN */
+        WARN_(self, "AIMS_ADD_PDN_INFO failed: %d", status);
+        self->pdn_state = PDN_NONE;
+        slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
+            TRUE);
+        slsi_ims_block(self);
+    }
+}
+
+static
+void
+slsi_ims_menu_resp(
+    SlsiRadioExt* ext,
+    int status,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    /* Shannon's service only logs a failure, and goes on */
+    self->pdn_req = 0;
+    if (status == SLSI_STATUS_DISCONNECTED) {
+        return;
+    } else if (status != SLSI_STATUS_SUCCESS) {
+        WARN_(self, "AIMS_HIDDEN_MENU failed: %d", status);
+    }
+    if (!self->menu_sent) {
+        self->menu_sent = TRUE;
+    } else {
+        self->oma_dm_sent = TRUE;
+    }
+    slsi_ims_send_pdn(self);
+}
+
+/* The next of: the hidden menu, the OMA-DM menu, AIMS_ADD_PDN_INFO */
+static
+void
+slsi_ims_send_pdn(
+    SlsiIms* self)
+{
+    GBytes* bytes;
+    SLSI_REQ req;
+    SlsiRadioExtResponseFunc resp;
+
+    if (!self->menu_sent) {
+        DBG_(self, "AIMS_HIDDEN_MENU");
+        req = SLSI_REQ_AIMS_HIDDEN_MENU;
+        bytes = slsi_ims_msg_hidden_menu(&self->config);
+        resp = slsi_ims_menu_resp;
+    } else if (!self->oma_dm_sent) {
+        DBG_(self, "AIMS_HIDDEN_MENU (OMA-DM)");
+        req = SLSI_REQ_AIMS_HIDDEN_MENU;
+        bytes = slsi_ims_msg_oma_dm();
+        resp = slsi_ims_menu_resp;
+    } else {
+        INFO_(self, "AIMS_ADD_PDN_INFO, %u + %u P-CSCF", self->pdn.n_pcscf4,
+            self->pdn.n_pcscf6);
+        req = SLSI_REQ_AIMS_ADD_PDN_INFO;
+        bytes = slsi_ims_msg_add_pdn_info(&self->pdn, SLSI_ADD_PDN_INITIAL,
+            OFFERING);
+        resp = slsi_ims_add_pdn_resp;
+    }
+    self->pdn_req = slsi_ims_request(self, req, bytes, resp);
+    if (!self->pdn_req) {
+        /* rild is going away, and the connected handler will clean up */
+        WARN_(self, "couldn't send request %u", req);
+    }
+}
+
+static
+void
+slsi_ims_start_pdn(
+    SlsiIms* self)
+{
+    if (!self->pdn.n_pcscf4 && !self->pdn.n_pcscf6) {
+        /* Shannon's service: "stop registration for invalid pcscf" */
+        WARN_(self, "the IMS data call has no P-CSCF");
+        self->pdn_state = PDN_NO_PCSCF;
+        slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
+            TRUE);
+        slsi_ims_block(self);
+    } else {
+        self->pdn_state = PDN_SENDING;
+        slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_REGISTERING, 0, TRUE);
+        slsi_ims_send_pdn(self);
+    }
+}
+
+static
+void
+slsi_ims_data_call_gone(
+    SlsiIms* self)
+{
+    INFO_(self, "IMS data call gone");
+    self->have_call = FALSE;
+    /* If we still wanted it, the network took it */
+    slsi_ims_del_pdn(self, self->wanted);
+    if (self->deregistering) {
+        slsi_ims_dereg_done(self);
+    } else {
+        slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
+            TRUE);
+    }
+    slsi_ims_update_wanted(self);
+}
+
+static
+void
+slsi_ims_data_call_changed(
+    SlsiIms* self,
+    const BinderExtImsDataCall* call)
+{
+    SlsiPdnInfo pdn;
+
+    if (!slsi_ims_pdn_info_parse(&pdn, call->addresses, call->dnses,
+        call->pcscf)) {
+        WARN_(self, "IMS data call %d has no address", call->cid);
+    }
+    if (!self->have_call) {
+        INFO_(self, "IMS data call %d on %s", call->cid, call->ifname);
+        self->have_call = TRUE;
+        self->pdn = pdn;
+        if (!self->deregistering) {
+            slsi_ims_start_pdn(self);
+        }
+    } else if (!slsi_ims_pdn_info_equal_addr(&self->pdn, &pdn)) {
+        /* A new address is a new registration */
+        INFO_(self, "IMS data call %d has a new address", call->cid);
+        slsi_ims_del_pdn(self, FALSE);
+        self->pdn = pdn;
+        slsi_ims_start_pdn(self);
+    } else if (!slsi_ims_pdn_info_equal_pcscf(&self->pdn, &pdn)) {
+        INFO_(self, "IMS data call %d has new P-CSCF servers", call->cid);
+        self->pdn = pdn;
+        switch (self->pdn_state) {
+        case PDN_SENT:
+            /* Shannon's service: initType 2, re-registration */
+            slsi_ims_send(self, SLSI_REQ_AIMS_ADD_PDN_INFO,
+                "AIMS_ADD_PDN_INFO", slsi_ims_msg_add_pdn_info(&self->pdn,
+                SLSI_ADD_PDN_PCSCF_CHANGED, OFFERING));
+            break;
+        case PDN_SENDING:
+            /* Send the new ones */
+            slsi_ims_cancel(self, &self->pdn_req);
+            slsi_ims_send_pdn(self);
+            break;
+        case PDN_NONE:
+        case PDN_NO_PCSCF:
+            if (!self->deregistering) {
+                slsi_ims_unblock_now(self);
+                slsi_ims_start_pdn(self);
+            }
+            break;
+        }
+    } else {
+        /* DNS servers or the MTU don't make the modem register again */
+        self->pdn = pdn;
+    }
+    slsi_ims_update_wanted(self);
+}
+
+/*==========================================================================*
+ * Indications
+ *==========================================================================*/
+
+static
+void
+slsi_ims_support_service_ind(
+    SlsiRadioExt* ext,
+    int slot,
+    guint msg_id,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    if (slsi_ims_msg_parse_support_service_ind(data, len, &self->service)) {
+        self->have_service = TRUE;
+        DBG_(self, "IMS_SUPPORT_SERVICE: VoPS %u, RAT %u, registration %u",
+            self->service.vops, self->service.rat, self->service.reg_state);
+        slsi_ims_update_wanted(self);
+    } else {
+        WARN_(self, "bad IMS_SUPPORT_SERVICE");
+    }
+}
+
+static
+void
+slsi_ims_registration_ind(
+    SlsiRadioExt* ext,
+    int slot,
+    guint msg_id,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    SlsiIms* self = THIS(user_data);
+    SlsiRegistration reg;
+
+    if (!slsi_ims_msg_parse_registration(data, len, &reg)) {
+        WARN_(self, "bad AIMS_REGISTRATION");
+        return;
+    }
+    INFO_(self, "AIMS_REGISTRATION state %u, features 0x%02x, status %u%s%s",
+        reg.state, reg.features, reg.status, reg.text ? ", " : "",
+        reg.text ? reg.text : "");
+
+    if (reg.state == SLSI_REG_VOLTE_REGISTERED) {
+        guint features = reg.features;
+
+        if (reg.status == SLSI_REG_STATUS_LIMITED) {
+            features &= ~SLSI_FEATURE_SMSIP;
+        }
+        self->retry_ms = self->retry_min_ms;
+        slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_REGISTERED, features,
+            TRUE);
+    } else if (reg.state == SLSI_REG_VOLTE_NOT_REGISTERED) {
+        if (self->deregistering) {
+            slsi_ims_dereg_done(self);
+        } else if (self->pdn_state == PDN_NONE ||
+            self->pdn_state == PDN_NO_PCSCF) {
+            /* Not about anything we asked for */
+            slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
+                TRUE);
+        } else {
+            switch (reg.status) {
+            case SLSI_REG_STATUS_FAIL_RETRY:
+            case SLSI_REG_STATUS_NETWORK_TRIGGERED:
+            case SLSI_REG_STATUS_FAIL_PCSCF_EXHAUSTED:
+                /* The modem keeps trying, on the same PDN */
+                slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_REGISTERING,
+                    0, TRUE);
+                break;
+            case SLSI_REG_STATUS_FAIL_ONGOING_CALL:
+            case SLSI_REG_STATUS_FAIL_START_TIMER:
+                /* Nothing to do about it */
+                slsi_ims_set_state(self,
+                    BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0, TRUE);
+                break;
+            default:
+                /*
+                 * 403, no response, a failure the modem won't retry: let
+                 * the PDN go and try again later from the start
+                 */
+                slsi_ims_del_pdn(self, FALSE);
+                slsi_ims_set_state(self,
+                    BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0, TRUE);
+                slsi_ims_block(self);
+                break;
+            }
+        }
+    }
+    slsi_ims_registration_clear(&reg);
+}
+
+static
+void
+slsi_ims_radio_state_ind(
+    SlsiRadioExt* ext,
+    int slot,
+    guint msg_id,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    if (len >= 4) {
+        const guint state = data[0] | (data[1] << 8) | (data[2] << 16) |
+            ((guint)data[3] << 24);
+
+        DBG_(self, "radio state %u", state);
+        if (state == RADIO_STATE_UNAVAILABLE) {
+            if (!self->radio_unavailable) {
+                INFO_(self, "radio unavailable, starting over");
+                self->radio_unavailable = TRUE;
+                slsi_ims_forget(self);
+                if (self->stack != STACK_NONE) {
+                    self->stack = STACK_RESET;
+                }
+                slsi_ims_update_wanted(self);
+            }
+        } else if (state == RADIO_STATE_ON && self->radio_unavailable) {
+            self->radio_unavailable = FALSE;
+            slsi_ims_update(self);
+        }
+    }
+}
+
+static
+void
+slsi_ims_connected(
+    SlsiRadioExt* ext,
+    gboolean connected,
+    void* user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    if (connected) {
+        if (self->stack == STACK_NONE) {
+            self->stack = STACK_RESET;
+            slsi_ims_update(self);
+        }
+    } else {
+        INFO_(self, "radioExternal gone");
+        slsi_ims_forget(self);
+        self->stack = STACK_NONE;
+        self->radio_unavailable = FALSE;
+        slsi_ims_update_wanted(self);
+    }
+}
+
+/*==========================================================================*
+ * Registration results
+ *==========================================================================*/
+
+static
+void
+slsi_ims_result_free(
+    SlsiImsResult* r)
+{
+    if (r->destroy) {
+        r->destroy(r->user_data);
+    }
+    g_free(r);
+}
+
+static
+gboolean
+slsi_ims_complete_results(
+    gpointer user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->results_id = 0;
+    g_object_ref(self);
+    while (self->results) {
+        GSList* first = self->results;
+        SlsiImsResult* r = first->data;
+
+        self->results = g_slist_delete_link(self->results, first);
+        if (r->complete) {
+            r->complete(BINDER_EXT_IMS(self), BINDER_EXT_IMS_RESULT_OK,
+                r->user_data);
+        }
+        slsi_ims_result_free(r);
+    }
+    g_object_unref(self);
+    return G_SOURCE_REMOVE;
+}
+
+/*==========================================================================*
+ * BinderExtImsInterface
+ *==========================================================================*/
+
+static
+BINDER_EXT_IMS_STATE
+slsi_ims_get_state(
+    BinderExtIms* ims)
+{
+    return THIS(ims)->state;
+}
+
+static
+BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY
+slsi_ims_get_registration_technology(
+    BinderExtIms* ims)
+{
+    return THIS(ims)->state == BINDER_EXT_IMS_STATE_REGISTERED ?
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR :
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
+}
+
+static
+guint
+slsi_ims_set_registration(
+    BinderExtIms* ims,
+    BINDER_EXT_IMS_REGISTRATION registration,
+    BinderExtImsResultFunc complete,
+    GDestroyNotify destroy,
+    void* user_data)
+{
+    SlsiIms* self = THIS(ims);
+    const gboolean on = (registration == BINDER_EXT_IMS_REGISTRATION_ON);
+    SlsiImsResult* r = g_new0(SlsiImsResult, 1);
+
+    DBG_(self, "registration %s", on ? "on" : "off");
+    if (self->registration_on != on) {
+        self->registration_on = on;
+        if (on) {
+            slsi_ims_unblock_now(self);
+        } else if (self->pdn_state == PDN_SENT &&
+            (self->state == BINDER_EXT_IMS_STATE_REGISTERED ||
+             self->state == BINDER_EXT_IMS_STATE_REGISTERING)) {
+            /* Keep the data call until the modem has deregistered */
+            self->deregistering = TRUE;
+            slsi_ims_send(self, SLSI_REQ_AIMS_DEREGISTRATION,
+                "AIMS_DEREGISTRATION", slsi_ims_msg_deregistration());
+            gutil_source_clear(&self->dereg_id);
+            self->dereg_id = g_timeout_add(self->dereg_ms,
+                slsi_ims_dereg_timeout, self);
+        } else {
+            slsi_ims_del_pdn(self, FALSE);
+            slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
+                TRUE);
+        }
+        slsi_ims_update_wanted(self);
+    }
+
+    /* The modem doesn't answer this as such */
+    r->id = ++self->last_result_id;
+    if (!r->id) {
+        r->id = ++self->last_result_id;
+    }
+    r->complete = complete;
+    r->destroy = destroy;
+    r->user_data = user_data;
+    self->results = g_slist_append(self->results, r);
+    if (!self->results_id) {
+        self->results_id = g_idle_add(slsi_ims_complete_results, self);
+    }
+    return r->id;
+}
+
+static
+void
+slsi_ims_cancel_registration(
+    BinderExtIms* ims,
+    guint id)
+{
+    SlsiIms* self = THIS(ims);
+    GSList* l;
+
+    for (l = self->results; l; l = l->next) {
+        SlsiImsResult* r = l->data;
+
+        if (r->id == id) {
+            self->results = g_slist_delete_link(self->results, l);
+            slsi_ims_result_free(r);
+            break;
+        }
+    }
+}
+
+static
+gulong
+slsi_ims_add_state_handler(
+    BinderExtIms* ims,
+    BinderExtImsFunc handler,
+    void* user_data)
+{
+    return G_LIKELY(handler) ? g_signal_connect(THIS(ims),
+        SIGNAL_STATE_CHANGED_NAME, G_CALLBACK(handler), user_data) : 0;
+}
+
+static
+void
+slsi_ims_remove_handler(
+    BinderExtIms* ims,
+    gulong id)
+{
+    if (G_LIKELY(id)) {
+        g_signal_handler_disconnect(THIS(ims), id);
+    }
+}
+
+static
+gboolean
+slsi_ims_get_data_call_wanted(
+    BinderExtIms* ims)
+{
+    return THIS(ims)->wanted;
+}
+
+static
+void
+slsi_ims_set_data_call(
+    BinderExtIms* ims,
+    const BinderExtImsDataCall* call)
+{
+    SlsiIms* self = THIS(ims);
+
+    if (call) {
+        slsi_ims_data_call_changed(self, call);
+    } else if (self->have_call) {
+        slsi_ims_data_call_gone(self);
+    }
+}
+
+static
+void
+slsi_ims_iface_init(
+    BinderExtImsInterface* iface)
+{
+    iface->flags |= BINDER_EXT_IMS_INTERFACE_FLAG_SMS_SUPPORT |
+        BINDER_EXT_IMS_INTERFACE_FLAG_VOICE_SUPPORT |
+        BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL;
+    iface->version = BINDER_EXT_IMS_INTERFACE_VERSION;
+    iface->get_state = slsi_ims_get_state;
+    iface->set_registration = slsi_ims_set_registration;
+    iface->cancel = slsi_ims_cancel_registration;
+    iface->add_state_handler = slsi_ims_add_state_handler;
+    iface->remove_handler = slsi_ims_remove_handler;
+    iface->get_registration_technology =
+        slsi_ims_get_registration_technology;
+    iface->get_data_call_wanted = slsi_ims_get_data_call_wanted;
+    iface->set_data_call = slsi_ims_set_data_call;
+}
+
+/*==========================================================================*
+ * API
+ *==========================================================================*/
+
+BinderExtIms*
+slsi_ims_new(
+    SlsiRadioExt* ext,
+    int slot,
+    const SlsiImsConfig* config,
+    const char* log_prefix)
+{
+    SlsiIms* self = g_object_new(THIS_TYPE, NULL);
+    SlsiRadioExt* e = slsi_radio_ext_ref(ext);
+
+    self->ext = e;
+    self->slot = slot;
+    self->log_prefix = (log_prefix && log_prefix[0]) ?
+        g_strconcat(log_prefix, " ", NULL) : g_strdup("");
+    if (config) {
+        self->config.stock_menu = config->stock_menu;
+        self->config.manufacturer = self->id_strings[0] =
+            g_strdup(config->manufacturer);
+        self->config.model = self->id_strings[1] = g_strdup(config->model);
+        self->config.build = self->id_strings[2] = g_strdup(config->build);
+        self->config.product = self->id_strings[3] =
+            g_strdup(config->product);
+        self->config.os_version = self->id_strings[4] =
+            g_strdup(config->os_version);
+        self->config.user_agent = self->id_strings[5] =
+            g_strdup(config->user_agent);
+    }
+
+    self->ext_id[EXT_EVENT_CONNECTED] =
+        slsi_radio_ext_add_connected_handler(e, slsi_ims_connected, self);
+    self->ext_id[EXT_EVENT_RADIO_STATE] =
+        slsi_radio_ext_add_indication_handler(e, slot,
+            SLSI_IND_RADIO_STATE_CHANGED, slsi_ims_radio_state_ind, self);
+    self->ext_id[EXT_EVENT_SUPPORT_SERVICE] =
+        slsi_radio_ext_add_indication_handler(e, slot,
+            SLSI_IND_IMS_SUPPORT_SERVICE, slsi_ims_support_service_ind, self);
+    self->ext_id[EXT_EVENT_REGISTRATION] =
+        slsi_radio_ext_add_indication_handler(e, slot,
+            SLSI_IND_AIMS_REGISTRATION, slsi_ims_registration_ind, self);
+
+    if (slsi_radio_ext_is_connected(e)) {
+        self->stack = STACK_RESET;
+        slsi_ims_update(self);
+    }
+    return BINDER_EXT_IMS(self);
+}
+
+void
+slsi_ims_set_sim_ready(
+    BinderExtIms* ims,
+    gboolean ready)
+{
+    SlsiIms* self = THIS(ims);
+
+    if (self->sim_ready != ready) {
+        DBG_(self, "SIM %sready", ready ? "" : "not ");
+        self->sim_ready = ready;
+        if (!ready) {
+            slsi_ims_unblock_now(self);
+        }
+        slsi_ims_update(self);
+    }
+}
+
+void
+slsi_ims_set_timeouts(
+    BinderExtIms* ims,
+    guint retry_min_ms,
+    guint retry_max_ms,
+    guint dereg_ms)
+{
+    SlsiIms* self = THIS(ims);
+
+    self->retry_min_ms = self->retry_ms = retry_min_ms;
+    self->retry_max_ms = retry_max_ms;
+    self->dereg_ms = dereg_ms;
+}
+
+/*==========================================================================*
+ * Internals
+ *==========================================================================*/
+
+static
+void
+slsi_ims_init(
+    SlsiIms* self)
+{
+    self->state = BINDER_EXT_IMS_STATE_NOT_REGISTERED;
+    self->retry_min_ms = self->retry_ms = RETRY_MIN_MS;
+    self->retry_max_ms = RETRY_MAX_MS;
+    self->dereg_ms = DEREG_MS;
+}
+
+static
+void
+slsi_ims_finalize(
+    GObject* object)
+{
+    SlsiIms* self = THIS(object);
+    guint i;
+
+    slsi_ims_cancel_all(self);
+    gutil_source_clear(&self->retry_id);
+    gutil_source_clear(&self->results_id);
+    g_slist_free_full(self->results, (GDestroyNotify) slsi_ims_result_free);
+    slsi_radio_ext_remove_all_handlers(self->ext, self->ext_id);
+    slsi_radio_ext_unref(self->ext);
+    for (i = 0; i < G_N_ELEMENTS(self->id_strings); i++) {
+        g_free(self->id_strings[i]);
+    }
+    g_free(self->log_prefix);
+    G_OBJECT_CLASS(PARENT_CLASS)->finalize(object);
+}
+
+static
+void
+slsi_ims_class_init(
+    SlsiImsClass* klass)
+{
+    G_OBJECT_CLASS(klass)->finalize = slsi_ims_finalize;
+    slsi_ims_signals[SIGNAL_STATE_CHANGED] =
+        g_signal_new(SIGNAL_STATE_CHANGED_NAME, G_OBJECT_CLASS_TYPE(klass),
+            G_SIGNAL_RUN_FIRST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+}

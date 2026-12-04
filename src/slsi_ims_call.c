@@ -1008,9 +1008,6 @@ slsi_ims_call_manage_ind(
     if (slsi_call_msg_parse_manage_ind(data, len, &ind)) {
         DBG_(self, "AIMS_CALL_MANAGE %u for %u: result %u, error %u",
             ind.ss_type, ind.call_id, ind.result, ind.error);
-        if (ind.ss_type == SLSI_SS_MERGE) {
-            ind.call_id = SLSI_CALL_ID_NONE;
-        }
         slsi_ims_call_manage_done(self, ind.ss_type, ind.call_id,
             ind.result == 0);
     } else {

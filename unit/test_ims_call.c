@@ -406,6 +406,7 @@ test_msg_small(
     static const guint8 ssn[] = { 4, 1, 0 };
     static const guint8 ringback[] = { 1, 0, 0, 0 };
     static const guint8 ringback0[] = { 0, 0, 0, 0 };
+    static const guint8 ringback2[] = { 2, 0, 0, 0 };
     static const guint8 rsp_ok[] = { 2, 0, 0 };
     static const guint8 rsp_fail[] = { 2, 1, 31 };
     static const guint8 xfer_started[] = { 2, 1, 0, 0, 0 };
@@ -437,6 +438,8 @@ test_msg_small(
     g_assert(slsi_call_msg_parse_ringback(ringback, 4, &b));
     g_assert(b);
     g_assert(slsi_call_msg_parse_ringback(ringback0, 4, &b));
+    g_assert(!b);
+    g_assert(slsi_call_msg_parse_ringback(ringback2, 4, &b));
     g_assert(!b);
     g_assert(!slsi_call_msg_parse_ringback(ringback, 3, &b));
 
@@ -1266,8 +1269,11 @@ test_swap(
         test_status(6, SLSI_CALL_HOLDING, 0));
     g_assert_cmpuint(test_transport_count(t.tt, SLSI_REQ_AIMS_CALL_MANAGE),
         == ,1);
+    g_assert(!test_transport_find(t.tt, SLSI_REQ_AIMS_MEDIA_STATE_IND));
     test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
         test_status(5, SLSI_CALL_HELD_BY_MO, 0));
+    d = test_sent(&t, SLSI_REQ_AIMS_MEDIA_STATE_IND, &len);
+    g_assert_cmpuint(d[0], == ,5);
     g_assert_cmpuint(test_transport_count(t.tt, SLSI_REQ_AIMS_CALL_MANAGE),
         == ,2);
     d = test_sent(&t, SLSI_REQ_AIMS_CALL_MANAGE, &len);
@@ -1721,6 +1727,7 @@ test_gone(
 {
     static const guint8 unavailable[] = { 1, 0, 0, 0 };
     static const guint8 on[] = { 10, 0, 0, 0 };
+    static const guint8 not_one[] = { 1, 0, 0, 1 };
     Test t;
 
     /* rild goes away */
@@ -1748,6 +1755,7 @@ test_gone(
     test_active_mo(&t, 5);
     t.changed = 0;
     test_indicate_data(&t, SLSI_IND_RADIO_STATE_CHANGED, on, 4);
+    test_indicate_data(&t, SLSI_IND_RADIO_STATE_CHANGED, not_one, 4);
     test_indicate_data(&t, SLSI_IND_RADIO_STATE_CHANGED, unavailable, 3);
     g_assert_cmpint(t.changed, == ,0);
     g_assert(test_dial(&t, "5550002", BINDER_EXT_TOA_LOCAL));

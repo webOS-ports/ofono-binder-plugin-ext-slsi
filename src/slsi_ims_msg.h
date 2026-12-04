@@ -22,6 +22,8 @@
  * every integer is little-endian.
  */
 
+#include "slsi_ids.h"
+
 #include <glib.h>
 
 /* AIMS_ADD_PDN_INFO pdnType, AIMS_DEL_PDN_INFO pdnType */
@@ -121,8 +123,8 @@ typedef struct slsi_support_service {
 
 gboolean slsi_ims_msg_parse_support_service_ind(const guint8* data,
     gsize len, SlsiSupportService* out);
-gboolean slsi_ims_msg_parse_support_service_resp(const guint8* data,
-    gsize len, SlsiSupportService* out);
+gboolean slsi_ims_msg_parse_support_service_resp(SLSI_PROTOCOL protocol,
+    const guint8* data, gsize len, SlsiSupportService* out);
 
 /* AIMS_REGISTRATION indication */
 typedef enum slsi_reg_state {

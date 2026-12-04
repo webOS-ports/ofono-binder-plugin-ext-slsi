@@ -23,6 +23,7 @@
  */
 
 #include "slsi_transport.h"
+#include "slsi_ids.h"
 
 typedef struct slsi_radio_ext SlsiRadioExt;
 
@@ -48,6 +49,8 @@ SlsiRadioExt* slsi_radio_ext_ref(SlsiRadioExt* ext);
 void slsi_radio_ext_unref(SlsiRadioExt* ext);
 gboolean slsi_radio_ext_is_connected(SlsiRadioExt* ext);
 void slsi_radio_ext_set_timeout(SlsiRadioExt* ext, guint ms);
+void slsi_radio_ext_set_protocol(SlsiRadioExt* ext, SLSI_PROTOCOL protocol);
+SLSI_PROTOCOL slsi_radio_ext_protocol(SlsiRadioExt* ext);
 
 /*
  * Returns the request id, 0 if it could not be sent; then func is not

@@ -132,11 +132,21 @@ slsi_slot_new(
 {
     SlsiSlot* self = g_object_new(THIS_TYPE, NULL);
     const char* menu = slsi_slot_param(params, "hiddenMenu");
+    const char* proto = slsi_slot_param(params, "protocol");
     char* prefix = g_strdup_printf("slsi%d", radio->slot_index);
     char* ua = NULL;
     SlsiImsConfig config;
 
     memset(&config, 0, sizeof(config));
+    /* Only the oldest firmware (Android 12) wants protocol 1 */
+    if (proto && !strcmp(proto, "1")) {
+        slsi_radio_ext_set_protocol(ext, SLSI_PROTOCOL_1);
+    } else {
+        if (proto && strcmp(proto, "2")) {
+            GWARN("%s: unknown protocol %s, using 2", prefix, proto);
+        }
+        slsi_radio_ext_set_protocol(ext, SLSI_PROTOCOL_2);
+    }
     if (menu && !g_ascii_strcasecmp(menu, "stock")) {
         config.stock_menu = TRUE;
     } else if (menu && g_ascii_strcasecmp(menu, "minimal")) {

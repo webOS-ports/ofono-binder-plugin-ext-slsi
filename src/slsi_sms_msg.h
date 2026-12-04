@@ -21,6 +21,8 @@
  * network/adaptor/SmsAdaptor) sends and reads them. Little-endian.
  */
 
+#include "slsi_ids.h"
+
 #include <glib.h>
 
 #define SLSI_SMS_TPDU_MAX 244
@@ -53,7 +55,8 @@ SLSI_SMS_STATUS slsi_sms_status(int error_code);
  * with its length octet in front, as in a 3GPP PDU, and NULL or an empty
  * one for none; tpdu is the SMS-SUBMIT without it.
  */
-GBytes* slsi_sms_msg_send(const guint8* sca, gsize sca_len,
+GBytes* slsi_sms_msg_send(SLSI_PROTOCOL protocol,
+    const guint8* sca, gsize sca_len,
     const guint8* tpdu, gsize tpdu_len);
 
 typedef struct slsi_sms_send_result {

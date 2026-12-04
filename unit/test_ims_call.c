@@ -173,8 +173,11 @@ test_msg_dial(
     void)
 {
     char longer[600];
-    gsize len;
-    GBytes* b = slsi_call_msg_dial("+15551234", SLSI_CLIR_INVOCATION);
+    gsize len, len2;
+    const guint8* d2;
+    GBytes* b2;
+    GBytes* b = slsi_call_msg_dial(SLSI_PROTOCOL_1, "+15551234",
+        SLSI_CLIR_INVOCATION);
     const guint8* d = g_bytes_get_data(b, &len);
     guint i;
 
@@ -202,7 +205,7 @@ test_msg_dial(
 
     memset(longer, '7', sizeof(longer) - 1);
     longer[sizeof(longer) - 1] = 0;
-    b = slsi_call_msg_dial(longer, SLSI_CLIR_SUPPRESSION);
+    b = slsi_call_msg_dial(SLSI_PROTOCOL_1, longer, SLSI_CLIR_SUPPRESSION);
     d = g_bytes_get_data(b, &len);
     g_assert_cmpuint(len, == ,673);
     g_assert_cmpuint(d[2], == ,8);
@@ -211,11 +214,26 @@ test_msg_dial(
     g_assert_cmpuint(d[522], == ,255);
     g_bytes_unref(b);
 
-    b = slsi_call_msg_dial(NULL, SLSI_CLIR_DEFAULT);
+    b = slsi_call_msg_dial(SLSI_PROTOCOL_1, NULL, SLSI_CLIR_DEFAULT);
     d = g_bytes_get_data(b, &len);
     g_assert_cmpuint(len, == ,673);
     g_assert_cmpuint(d[3], == ,0);
     g_bytes_unref(b);
+
+    /* Protocol 2: the same, then 0, ecall_ui and an empty URN */
+    b = slsi_call_msg_dial(SLSI_PROTOCOL_1, "+15551234",
+        SLSI_CLIR_INVOCATION);
+    b2 = slsi_call_msg_dial(SLSI_PROTOCOL_2, "+15551234",
+        SLSI_CLIR_INVOCATION);
+    d = g_bytes_get_data(b, &len);
+    d2 = g_bytes_get_data(b2, &len2);
+    g_assert_cmpuint(len2, == ,679);
+    g_assert(!memcmp(d, d2, len));
+    for (i = 673; i < 679; i++) {
+        g_assert_cmpuint(d2[i], == ,0);
+    }
+    g_bytes_unref(b);
+    g_bytes_unref(b2);
 }
 
 static
@@ -245,6 +263,7 @@ test_msg_requests(
     static const guint8 frame[] = { 0, 2, 0x88, 0x77, 0x66, 0x55, 0x44,
         0x33, 0x22, 0x11 };
     static const guint8 media[] = { 9, 1 };
+    guint8 media2[24];
     guint8 deflect[63];
     guint8 transfer[87];
 
@@ -256,7 +275,14 @@ test_msg_requests(
     test_bytes_equal(slsi_call_msg_dtmf(3, '#'), dtmf, sizeof(dtmf));
     test_bytes_equal(slsi_call_msg_frame_time(0x1122334455667788ULL), frame,
         sizeof(frame));
-    test_bytes_equal(slsi_call_msg_media_state(9), media, sizeof(media));
+    test_bytes_equal(slsi_call_msg_media_state(SLSI_PROTOCOL_1, 9), media,
+        sizeof(media));
+    /* Protocol 2: no action, no RTP context */
+    memset(media2, 0, sizeof(media2));
+    media2[0] = 9;
+    media2[1] = 1;
+    test_bytes_equal(slsi_call_msg_media_state(SLSI_PROTOCOL_2, 9), media2,
+        sizeof(media2));
 
     memset(deflect, 0, sizeof(deflect));
     deflect[0] = 4;
@@ -1781,6 +1807,40 @@ test_gone(
 
 static
 void
+test_protocol2(
+    void)
+{
+    Test t;
+    gsize len;
+    const guint8* d;
+    guint i;
+
+    /* What's sent follows the radio ext's protocol */
+    test_init(&t);
+    slsi_radio_ext_set_protocol(t.ext, SLSI_PROTOCOL_2);
+    g_assert(test_dial(&t, "+15550001", BINDER_EXT_TOA_LOCAL));
+    d = test_sent(&t, SLSI_REQ_AIMS_DIAL, &len);
+    g_assert_cmpuint(len, == ,679);
+    g_assert_cmpuint(d[3], == ,9);
+    g_assert(!memcmp(d + 5, "+15550001", 9));
+    test_respond(&t, SLSI_REQ_AIMS_DIAL, 0, NULL, 0);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(5, SLSI_CALL_DIALING, 0));
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_OK);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(5, SLSI_CALL_ACTIVE, 0));
+    d = test_sent(&t, SLSI_REQ_AIMS_MEDIA_STATE_IND, &len);
+    g_assert_cmpuint(len, == ,24);
+    g_assert_cmpuint(d[0], == ,5);
+    g_assert_cmpuint(d[1], == ,1);
+    for (i = 2; i < len; i++) {
+        g_assert_cmpuint(d[i], == ,0);
+    }
+    test_cleanup(&t);
+}
+
+static
+void
 test_srvcc(
     void)
 {
@@ -1841,5 +1901,6 @@ main(
     g_test_add_func(TEST_("unref_in_complete"), test_unref_in_complete);
     g_test_add_func(TEST_("gone"), test_gone);
     g_test_add_func(TEST_("srvcc"), test_srvcc);
+    g_test_add_func(TEST_("protocol2"), test_protocol2);
     return g_test_run();
 }

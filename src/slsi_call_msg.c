@@ -38,13 +38,14 @@ slsi_call_msg_take(
 
 GBytes*
 slsi_call_msg_dial(
+    SLSI_PROTOCOL protocol,
     const char* number,
     guint clir)
 {
     const gsize n = number ? MIN(strlen(number), SLSI_CALL_NUMBER_MAX) : 0;
     SlsiWriter w;
 
-    /* RilReqDial, 673 bytes */
+    /* RilReqDial, 673 bytes (protocol 1) or 679 */
     slsi_writer_init(&w);
     slsi_writer_u16(&w, SLSI_CALL_TYPE_VOICE);
     slsi_writer_u8(&w, clir);
@@ -65,6 +66,11 @@ slsi_call_msg_dial(
     slsi_writer_u8(&w, 0);              /* msd_len */
     slsi_writer_zeros(&w, MSD_SIZE);
     slsi_writer_u8(&w, 0);              /* geolocation_support */
+    if (protocol >= SLSI_PROTOCOL_2) {
+        slsi_writer_u8(&w, 0);          /* (always 0) */
+        slsi_writer_u8(&w, 0);          /* ecall_ui */
+        slsi_writer_u32(&w, 0);         /* emergency_urn_len, no URN */
+    }
     return slsi_call_msg_take(&w);
 }
 
@@ -142,14 +148,21 @@ slsi_call_msg_frame_time(
 
 GBytes*
 slsi_call_msg_media_state(
+    SLSI_PROTOCOL protocol,
     guint call_id)
 {
     SlsiWriter w;
 
-    /* RilReqMediaStateInd: call_id, is_active (always 1) */
+    /* RilReqMediaStateInd: call_id, is_active/state (always 1) */
     slsi_writer_init(&w);
     slsi_writer_u8(&w, call_id);
     slsi_writer_u8(&w, 1);
+    if (protocol >= SLSI_PROTOCOL_2) {
+        /* What MediaAdaptor.sendMediaInd leaves: no action, no RTP */
+        slsi_writer_u8(&w, 0);          /* action */
+        slsi_writer_u8(&w, 0);          /* rtp_context_present */
+        slsi_writer_zeros(&w, 8 + 8 + 4);   /* ssrc, timestamp, seq */
+    }
     return slsi_call_msg_take(&w);
 }
 

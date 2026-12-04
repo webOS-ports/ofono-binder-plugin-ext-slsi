@@ -36,6 +36,7 @@ slsi_sms_status(
 
 GBytes*
 slsi_sms_msg_send(
+    SLSI_PROTOCOL protocol,
     const guint8* sca,
     gsize sca_len,
     const guint8* tpdu,
@@ -62,6 +63,9 @@ slsi_sms_msg_send(
     slsi_writer_bytes(&w, tpdu, tpdu_len);
     slsi_writer_zeros(&w, SLSI_SMS_TPDU_MAX - tpdu_len);
     slsi_writer_u8(&w, 0);      /* sms_type: normal, not emergency */
+    if (protocol >= SLSI_PROTOCOL_2) {
+        slsi_writer_u8(&w, 0);  /* geolocation_support */
+    }
     data = slsi_writer_free(&w, &n);
     return g_bytes_new_take(data, n);
 }

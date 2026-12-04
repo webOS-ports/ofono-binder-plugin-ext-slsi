@@ -40,11 +40,13 @@ test_msg_send(
     static const guint8 short_sca[] = { 0x03, 0x91, 0x13 };
     guint8 big[300];
     GBytes* b;
-    gsize len;
+    GBytes* b2;
+    gsize len, len2;
     const guint8* d;
+    const guint8* d2;
 
     /* No SC address: a bare type of number, as Shannon's service */
-    b = slsi_sms_msg_send(NULL, 0, test_tpdu, sizeof(test_tpdu));
+    b = slsi_sms_msg_send(SLSI_PROTOCOL_1, NULL, 0, test_tpdu, sizeof(test_tpdu));
     d = g_bytes_get_data(b, &len);
     g_assert_cmpuint(len, == ,259);
     g_assert_cmpuint(d[0], == ,1);
@@ -57,7 +59,7 @@ test_msg_send(
     g_bytes_unref(b);
 
     /* One without its length octet */
-    b = slsi_sms_msg_send(sca, sizeof(sca), test_tpdu, sizeof(test_tpdu));
+    b = slsi_sms_msg_send(SLSI_PROTOCOL_1, sca, sizeof(sca), test_tpdu, sizeof(test_tpdu));
     d = g_bytes_get_data(b, &len);
     g_assert_cmpuint(len, == ,259);
     g_assert_cmpuint(d[0], == ,7);
@@ -66,14 +68,14 @@ test_msg_send(
     g_bytes_unref(b);
 
     /* Longer than it is */
-    b = slsi_sms_msg_send(bad_sca, sizeof(bad_sca), test_tpdu,
+    b = slsi_sms_msg_send(SLSI_PROTOCOL_1, bad_sca, sizeof(bad_sca), test_tpdu,
         sizeof(test_tpdu));
     d = g_bytes_get_data(b, &len);
     g_assert_cmpuint(d[0], == ,1);
     g_assert_cmpuint(d[1], == ,0x81);
     g_bytes_unref(b);
 
-    b = slsi_sms_msg_send(short_sca, sizeof(short_sca), test_tpdu,
+    b = slsi_sms_msg_send(SLSI_PROTOCOL_1, short_sca, sizeof(short_sca), test_tpdu,
         sizeof(test_tpdu));
     d = g_bytes_get_data(b, &len);
     g_assert_cmpuint(d[0], == ,1);
@@ -82,13 +84,25 @@ test_msg_send(
 
     /* Too long a TPDU is cut */
     memset(big, 0x55, sizeof(big));
-    b = slsi_sms_msg_send(NULL, 0, big, sizeof(big));
+    b = slsi_sms_msg_send(SLSI_PROTOCOL_1, NULL, 0, big, sizeof(big));
     d = g_bytes_get_data(b, &len);
     g_assert_cmpuint(len, == ,259);
     g_assert_cmpuint(d[13], == ,244);
     g_assert_cmpuint(d[257], == ,0x55);
     g_assert_cmpuint(d[258], == ,0);
     g_bytes_unref(b);
+    /* Protocol 2: geolocation support (none) at the end */
+    b = slsi_sms_msg_send(SLSI_PROTOCOL_1, sca, sizeof(sca), test_tpdu,
+        sizeof(test_tpdu));
+    b2 = slsi_sms_msg_send(SLSI_PROTOCOL_2, sca, sizeof(sca), test_tpdu,
+        sizeof(test_tpdu));
+    d = g_bytes_get_data(b, &len);
+    d2 = g_bytes_get_data(b2, &len2);
+    g_assert_cmpuint(len2, == ,260);
+    g_assert(!memcmp(d, d2, len));
+    g_assert_cmpuint(d2[259], == ,0);
+    g_bytes_unref(b);
+    g_bytes_unref(b2);
 }
 
 static
@@ -323,6 +337,15 @@ test_sent(
     /* It's gone */
     binder_ext_sms_cancel(t.sms, id);
     g_assert_cmpint(t.destroyed, == ,1);
+    test_cleanup(&t);
+
+    /* Protocol 2: one byte more */
+    test_init(&t);
+    slsi_radio_ext_set_protocol(t.ext, SLSI_PROTOCOL_2);
+    g_assert(test_send(&t, NULL, BINDER_EXT_SMS_SEND_NO_FLAGS));
+    f = test_transport_find(t.tt, SLSI_REQ_AIMS_SEND_SMS);
+    g_assert(f);
+    g_assert_cmpuint(g_bytes_get_size(f->data), == ,260);
     test_cleanup(&t);
 }
 

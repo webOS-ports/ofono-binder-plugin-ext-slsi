@@ -61,6 +61,7 @@ struct slsi_radio_ext {
     gint refcount;
     SlsiTransport* transport;
     guint timeout_ms;
+    SLSI_PROTOCOL protocol;
     int last_serial;
     gulong last_handler_id;
     GHashTable* requests;       /* serial -> SlsiRequest */
@@ -436,6 +437,7 @@ slsi_radio_ext_new(
     g_atomic_int_set(&ext->refcount, 1);
     ext->transport = transport;
     ext->timeout_ms = DEFAULT_TIMEOUT_MS;
+    ext->protocol = SLSI_PROTOCOL_1;
     ext->requests = g_hash_table_new(g_direct_hash, g_direct_equal);
     ext->ind_segments = g_hash_table_new_full(g_direct_hash,
         g_direct_equal, NULL, slsi_segments_free);
@@ -492,6 +494,23 @@ slsi_radio_ext_set_timeout(
     if (ext) {
         ext->timeout_ms = ms ? ms : DEFAULT_TIMEOUT_MS;
     }
+}
+
+void
+slsi_radio_ext_set_protocol(
+    SlsiRadioExt* ext,
+    SLSI_PROTOCOL protocol)
+{
+    if (ext) {
+        ext->protocol = protocol;
+    }
+}
+
+SLSI_PROTOCOL
+slsi_radio_ext_protocol(
+    SlsiRadioExt* ext)
+{
+    return ext ? ext->protocol : SLSI_PROTOCOL_1;
 }
 
 static

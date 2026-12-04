@@ -383,7 +383,7 @@ slsi_ims_call_media_state(
 {
     /* Shannon's service sends it for audio calls too */
     slsi_ims_call_send(self, SLSI_REQ_AIMS_MEDIA_STATE_IND,
-        slsi_call_msg_media_state(cp_id));
+        slsi_call_msg_media_state(slsi_radio_ext_protocol(self->ext), cp_id));
 }
 
 /*==========================================================================*
@@ -1236,6 +1236,7 @@ slsi_ims_call_dial(
     void* user_data)
 {
     SlsiImsCall* self = THIS(ext);
+    const SLSI_PROTOCOL protocol = slsi_radio_ext_protocol(self->ext);
     const char* digits = number ? number : "";
     gboolean international = (toa == BINDER_EXT_TOA_INTERNATIONAL);
     char* dial;
@@ -1280,7 +1281,7 @@ slsi_ims_call_dial(
         g_bytes_new(NULL, 0));
     op = slsi_ims_call_op_new(self, "dial");
     g_queue_push_tail(&op->steps, slsi_call_step_new(STEP_DIAL,
-        SLSI_REQ_AIMS_DIAL, slsi_call_msg_dial(dial, wire_clir)));
+        SLSI_REQ_AIMS_DIAL, slsi_call_msg_dial(protocol, dial, wire_clir)));
     g_free(self->dial_number);
     self->dial_number = g_strdup(digits);
     self->dial_international = international;

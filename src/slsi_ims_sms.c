@@ -318,7 +318,8 @@ slsi_ims_sms_send(
         WARN_(self, "can't send a %u byte SMS", (guint)pdu_len);
         return 0;
     }
-    bytes = slsi_sms_msg_send((const guint8*)smsc, sca_len, pdu, pdu_len);
+    bytes = slsi_sms_msg_send(slsi_radio_ext_protocol(self->ext),
+        (const guint8*)smsc, sca_len, pdu, pdu_len);
     data = g_bytes_get_data(bytes, &len);
     send = g_new0(SlsiImsSmsSend, 1);
     send->self = self;

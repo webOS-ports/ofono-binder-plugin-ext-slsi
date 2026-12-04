@@ -487,20 +487,40 @@ slsi_ims_msg_parse_support_service_ind(
 
 gboolean
 slsi_ims_msg_parse_support_service_resp(
+    SLSI_PROTOCOL protocol,
     const guint8* data,
     gsize len,
     SlsiSupportService* out)
 {
     SlsiReader r;
-    guint32 vops, emc, socket, rat, reg_state;
+    guint vops, emc, socket, rat, reg_state;
 
-    /* RilReqGetImsSupportService: the same, as i32, with the socket id */
+    /*
+     * RilReqGetImsSupportService: the same as the indication, with the
+     * socket id. As i32s in protocol 1, as bytes since. What follows
+     * (cell id, LAC/TAC, PLMN) isn't used.
+     */
     slsi_reader_init(&r, data, len);
-    slsi_reader_u32(&r, &vops);
-    slsi_reader_u32(&r, &emc);
-    slsi_reader_u32(&r, &socket);
-    slsi_reader_u32(&r, &rat);
-    slsi_reader_u32(&r, &reg_state);
+    if (protocol >= SLSI_PROTOCOL_2) {
+        slsi_reader_u8(&r, &vops);
+        slsi_reader_u8(&r, &emc);
+        slsi_reader_u8(&r, &socket);
+        slsi_reader_u8(&r, &rat);
+        slsi_reader_u8(&r, &reg_state);
+    } else {
+        guint32 v[5];
+        guint i;
+
+        for (i = 0; i < G_N_ELEMENTS(v); i++) {
+            slsi_reader_u32(&r, v + i);
+        }
+        vops = v[0];
+        emc = v[1];
+        socket = v[2];
+        rat = v[3];
+        reg_state = v[4];
+    }
+    (void)socket;
     if (slsi_reader_ok(&r)) {
         out->vops = vops;
         out->emc = emc;

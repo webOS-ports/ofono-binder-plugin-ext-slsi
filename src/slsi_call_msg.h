@@ -22,6 +22,8 @@
  * them. Little-endian; strings are bytes, not NUL-terminated.
  */
 
+#include "slsi_ids.h"
+
 #include <glib.h>
 
 #define SLSI_CALL_NUMBER_MAX 513
@@ -64,13 +66,14 @@ typedef enum slsi_call_state {
 #define SLSI_SSN_HOLD 1
 #define SLSI_SSN_RETRIEVE 2
 
-GBytes* slsi_call_msg_dial(const char* number, guint clir);
+GBytes* slsi_call_msg_dial(SLSI_PROTOCOL protocol, const char* number,
+    guint clir);
 GBytes* slsi_call_msg_answer(void);
 GBytes* slsi_call_msg_hangup(guint call_id, guint reason);
 GBytes* slsi_call_msg_manage(guint ss_type, guint call_id);
 GBytes* slsi_call_msg_dtmf(guint call_id, char digit);
 GBytes* slsi_call_msg_frame_time(guint64 now_ms);
-GBytes* slsi_call_msg_media_state(guint call_id);
+GBytes* slsi_call_msg_media_state(SLSI_PROTOCOL protocol, guint call_id);
 GBytes* slsi_call_msg_deflect(guint call_id, const char* number);
 
 /* CALL_TRANSFER, consultative: call_id goes to target_id's other end */

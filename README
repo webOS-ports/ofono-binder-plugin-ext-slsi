@@ -51,8 +51,20 @@ Parameters, all optional:
       leaves the modem's own settings for the rest. stock sends the first
       part of the menu as Shannon's service does, with its SIP ports,
       registration expiry and media ports.
+  protocol=1|2
+      Which message layouts rild expects. It goes with the vendor
+      firmware, not with the phone. 2 (default) for every firmware
+      checked from Pixel 7 CP2A.260705.006 on: bluejay (Pixel 6a)
+      Android 16 and 17, panther (Pixel 7), shiba (Pixel 8), tokay
+      (Pixel 9), frankel (Pixel 10). 1 for bluejay's Android 12 firmware
+      (SD2A.220601.002.B1). See slsi_ids.h for what differs.
   radioExternalDevice
       The hwbinder device. Default /dev/hwbinder.
+
+Pixel 10 (frankel and its siblings) serves radioExternal as an AIDL
+service (vendor.samsung_slsi.telephony.hardware.radioExternal.
+IOemSlsiRadioExternal/default on /dev/binder), which this extension
+doesn't speak yet. Pixels 6 to 9 serve it on hwbinder as above.
 
 It needs a libofonobinderpluginext with the IMS data call interface
 (BinderExtIms version 4). With upstream oFono, build with
@@ -66,7 +78,8 @@ Building and testing
   make test             unit tests (unit/), against a fake rild
 
 The unit tests send and read every message byte for byte. Layouts are
-from ShannonIms.apk on bluejay (Pixel 6a) SD2A.220601.002.B1.
+from ShannonIms.apk on bluejay (Pixel 6a) SD2A.220601.002.B1 (protocol 1)
+and tokay (Pixel 9) CP4A.261205.008.B2 (protocol 2).
 
 Credits
 -------

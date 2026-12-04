@@ -294,6 +294,11 @@ test_support_service(
     static const guint8 resp[] = {
         1, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  20, 0, 0, 0,  5, 0, 0, 0
     };
+    /* Protocol 2: bytes, then cell id (u64), LAC/TAC (i32), PLMN[7] */
+    static const guint8 resp2[] = {
+        1, 0, 0, 20, 5,  0x44, 0x33, 0x22, 0x11, 0, 0, 0, 0,
+        0x34, 0x12, 0, 0,  '3', '1', '0', '2', '6', '0', 0
+    };
     SlsiSupportService s;
 
     memset(&s, 0, sizeof(s));
@@ -304,13 +309,32 @@ test_support_service(
     g_assert(!slsi_ims_msg_parse_support_service_ind(ind, 4, &s));
 
     memset(&s, 0, sizeof(s));
-    g_assert(slsi_ims_msg_parse_support_service_resp(resp, sizeof(resp),
-        &s));
+    g_assert(slsi_ims_msg_parse_support_service_resp(SLSI_PROTOCOL_1, resp,
+        sizeof(resp), &s));
     g_assert_cmpuint(s.vops, == ,1);
     g_assert_cmpuint(s.rat, == ,20);
     g_assert_cmpuint(s.reg_state, == ,5);
-    g_assert(!slsi_ims_msg_parse_support_service_resp(resp, 19, &s));
+    g_assert(!slsi_ims_msg_parse_support_service_resp(SLSI_PROTOCOL_1, resp,
+        19, &s));
     g_assert_cmpuint(s.rat, == ,20);    /* left alone */
+
+    memset(&s, 0, sizeof(s));
+    g_assert(slsi_ims_msg_parse_support_service_resp(SLSI_PROTOCOL_2, resp2,
+        sizeof(resp2), &s));
+    g_assert_cmpuint(s.vops, == ,1);
+    g_assert_cmpuint(s.rat, == ,20);
+    g_assert_cmpuint(s.reg_state, == ,5);
+    /* Without what follows too */
+    memset(&s, 0, sizeof(s));
+    g_assert(slsi_ims_msg_parse_support_service_resp(SLSI_PROTOCOL_2, resp2,
+        5, &s));
+    g_assert_cmpuint(s.rat, == ,20);
+    g_assert_cmpuint(s.reg_state, == ,5);
+    g_assert(!slsi_ims_msg_parse_support_service_resp(SLSI_PROTOCOL_2, resp2,
+        4, &s));
+    /* Protocol 1 reads a protocol 2 answer as nothing it can use */
+    g_assert(!slsi_ims_msg_parse_support_service_resp(SLSI_PROTOCOL_1, resp2,
+        5, &s));
 }
 
 static

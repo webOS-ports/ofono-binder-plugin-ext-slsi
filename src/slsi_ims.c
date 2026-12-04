@@ -447,7 +447,8 @@ slsi_ims_support_service_resp(
     self->support_req = 0;
     if (status != SLSI_STATUS_SUCCESS) {
         WARN_(self, "GET_IMS_SUPPORT_SERVICE failed: %d", status);
-    } else if (!slsi_ims_msg_parse_support_service_resp(data, len,
+    } else if (!slsi_ims_msg_parse_support_service_resp(
+        slsi_radio_ext_protocol(ext), data, len,
         &self->service)) {
         WARN_(self, "GET_IMS_SUPPORT_SERVICE: bad answer");
     } else {

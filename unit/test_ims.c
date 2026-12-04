@@ -24,6 +24,8 @@
 static const guint8 support_lte[] = {
     1, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  14, 0, 0, 0,  1, 0, 0, 0
 };
+/* The same in protocol 2, without cell id, LAC/TAC and PLMN */
+static const guint8 support_lte2[] = { 1, 0, 0, 14, 1 };
 
 typedef struct test {
     TestTransport* tt;
@@ -433,6 +435,35 @@ test_ipv6(
 
 static
 void
+test_disconnect_menu(
+    void)
+{
+    Test t;
+
+    /* rild goes with the hidden menu pending: it's sent again, all of it */
+    test_start(&t);
+    test_set_call(&t, test_addr, test_pcscf);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,1);
+    test_transport_set_connected(t.tt, FALSE);
+    test_transport_clear(t.tt);
+    test_transport_set_connected(t.tt, TRUE);
+    test_respond(&t, SLSI_REQ_AIMS_STACK_STOP_REQ, 0);
+    test_respond(&t, SLSI_REQ_AIMS_XCAPM_STOP_REQ, 0);
+    test_respond(&t, SLSI_REQ_AIMS_STACK_START_REQ, 0);
+    test_respond_data(&t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, support_lte,
+        sizeof(support_lte));
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,1);
+    /* The menu, then the OMA-DM one, then AIMS_ADD_PDN_INFO */
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,0);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,2);
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,1);
+    test_cleanup(&t);
+}
+
+static
+void
 test_disconnect_add_pdn(
     void)
 {
@@ -454,6 +485,40 @@ test_disconnect_add_pdn(
     g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,1);
     test_respond_data(&t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, support_lte,
         sizeof(support_lte));
+    g_assert(test_wanted(&t));
+    test_cleanup(&t);
+}
+
+static
+void
+test_protocol2(
+    void)
+{
+    Test t;
+
+    /* GET_IMS_SUPPORT_SERVICE's answer is read as the protocol says */
+    test_start(&t);
+    g_assert(test_wanted(&t));
+    slsi_radio_ext_set_protocol(t.ext, SLSI_PROTOCOL_2);
+    test_transport_set_connected(t.tt, FALSE);
+    test_transport_clear(t.tt);
+    test_transport_set_connected(t.tt, TRUE);
+    test_respond(&t, SLSI_REQ_AIMS_STACK_STOP_REQ, 0);
+    test_respond(&t, SLSI_REQ_AIMS_XCAPM_STOP_REQ, 0);
+    test_respond(&t, SLSI_REQ_AIMS_STACK_START_REQ, 0);
+    g_assert(!test_wanted(&t));
+    /* A protocol 1 answer gives no LTE: VoPS 1, then all 0 */
+    test_respond_data(&t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, support_lte,
+        sizeof(support_lte));
+    g_assert(!test_wanted(&t));
+    test_transport_set_connected(t.tt, FALSE);
+    test_transport_clear(t.tt);
+    test_transport_set_connected(t.tt, TRUE);
+    test_respond(&t, SLSI_REQ_AIMS_STACK_STOP_REQ, 0);
+    test_respond(&t, SLSI_REQ_AIMS_XCAPM_STOP_REQ, 0);
+    test_respond(&t, SLSI_REQ_AIMS_STACK_START_REQ, 0);
+    test_respond_data(&t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, support_lte2,
+        sizeof(support_lte2));
     g_assert(test_wanted(&t));
     test_cleanup(&t);
 }
@@ -953,6 +1018,7 @@ main(
     g_test_add_func(TEST_("pcscf_later"), test_pcscf_later);
     g_test_add_func(TEST_("ipv6"), test_ipv6);
     g_test_add_func(TEST_("disconnect_add_pdn"), test_disconnect_add_pdn);
+    g_test_add_func(TEST_("disconnect_menu"), test_disconnect_menu);
     g_test_add_func(TEST_("rejected"), test_rejected);
     g_test_add_func(TEST_("retrying"), test_retrying);
     g_test_add_func(TEST_("add_pdn_failed"), test_add_pdn_failed);
@@ -973,5 +1039,6 @@ main(
     g_test_add_func(TEST_("not_connected"), test_not_connected);
     g_test_add_func(TEST_("results"), test_results);
     g_test_add_func(TEST_("unref_pending"), test_unref_pending);
+    g_test_add_func(TEST_("protocol2"), test_protocol2);
     return g_test_run();
 }

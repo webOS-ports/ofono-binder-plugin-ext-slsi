@@ -66,4 +66,22 @@ typedef enum slsi_ind {
     SLSI_IND_CP_CARRIER_CONFIG_CHANGED = 9000
 } SLSI_IND;
 
+/*
+ * The message ids above are the same in every build looked at, but some
+ * layouts grew. Which one rild expects goes with the vendor firmware, not
+ * with the phone, and rild doesn't say which requests it wants, so it's set
+ * per device (the "protocol" key of the extension's configuration).
+ *
+ * SLSI_PROTOCOL_1: ShannonIms of bluejay SD2A.220601.002.B1 (Android 12).
+ * SLSI_PROTOCOL_2: ShannonIms of panther CP2A.260705.006 and tokay
+ *   CP4A.261205.008.B2. Against 1: AIMS_DIAL ends with an ecall UI byte
+ *   and an emergency URN, AIMS_SEND_SMS with geolocation support,
+ *   AIMS_MEDIA_STATE_IND carries an action and an RTP context, and
+ *   GET_IMS_SUPPORT_SERVICE answers in bytes instead of i32s.
+ */
+typedef enum slsi_protocol {
+    SLSI_PROTOCOL_1 = 1,
+    SLSI_PROTOCOL_2 = 2
+} SLSI_PROTOCOL;
+
 #endif /* SLSI_IDS_H */

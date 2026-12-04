@@ -15,8 +15,10 @@
 
 #include "slsi_slot.h"
 #include "slsi_ims.h"
+#include "slsi_ims_sms.h"
 
 #include <binder_ext_ims.h>
+#include <binder_ext_sms.h>
 #include <binder_ext_slot_impl.h>
 
 #include <ofono/watch.h>
@@ -29,6 +31,7 @@ typedef BinderExtSlotClass SlsiSlotClass;
 typedef struct slsi_slot {
     BinderExtSlot parent;
     BinderExtIms* ims;
+    BinderExtSms* sms;
     struct ofono_watch* watch;
     gulong watch_id;
 } SlsiSlot;
@@ -54,6 +57,10 @@ slsi_slot_terminate(
     if (self->ims) {
         binder_ext_ims_unref(self->ims);
         self->ims = NULL;
+    }
+    if (self->sms) {
+        binder_ext_sms_unref(self->sms);
+        self->sms = NULL;
     }
 }
 
@@ -81,6 +88,8 @@ slsi_slot_get_interface(
 
     if (iface == BINDER_EXT_TYPE_IMS) {
         return self->ims;
+    } else if (iface == BINDER_EXT_TYPE_SMS) {
+        return self->sms;
     } else {
         return BINDER_EXT_SLOT_CLASS(PARENT_CLASS)->get_interface(slot, iface);
     }
@@ -144,6 +153,7 @@ slsi_slot_new(
     }
 
     self->ims = slsi_ims_new(ext, radio->slot_index, &config, prefix);
+    self->sms = slsi_ims_sms_new(ext, radio->slot_index, prefix);
     if (radio->modem) {
         self->watch = ofono_watch_new(radio->modem);
         self->watch_id = ofono_watch_add_imsi_changed_handler(self->watch,

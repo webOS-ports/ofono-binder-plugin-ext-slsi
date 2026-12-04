@@ -51,6 +51,7 @@ SRC = \
   slsi_radio_ext.c \
   slsi_slot.c \
   slsi_sms_msg.c \
+  slsi_transport_aidl.c \
   slsi_transport_hidl.c
 
 #

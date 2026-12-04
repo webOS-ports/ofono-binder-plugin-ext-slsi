@@ -15,6 +15,7 @@
 
 #include "slsi_ext.h"
 #include "slsi_slot.h"
+#include "slsi_transport_aidl.h"
 #include "slsi_transport_hidl.h"
 
 #include <binder_ext_plugin_impl.h>
@@ -49,14 +50,26 @@ slsi_ext_new_slot(
     GHashTable* params)
 {
     SlsiExt* self = THIS(plugin);
-    /* radioExternal is HIDL, whatever IRadio is */
+    /*
+     * radioExternal is HIDL up to Pixel 9 and AIDL from Pixel 10 on,
+     * whatever IRadio is
+     */
+    const char* type = params ? g_hash_table_lookup(params,
+        "radioExternal") : NULL;
     const char* param = params ? g_hash_table_lookup(params,
         "radioExternalDevice") : NULL;
-    const char* dev = param ? param : "/dev/hwbinder";
-    SlsiRadioExt* ext = g_hash_table_lookup(self->radio_ext, dev);
+    const gboolean aidl = type && !g_ascii_strcasecmp(type, "aidl");
+    const char* dev = (param && param[0]) ? param :
+        aidl ? "/dev/binder" : "/dev/hwbinder";
+    SlsiRadioExt* ext;
 
+    if (type && !aidl && g_ascii_strcasecmp(type, "hidl")) {
+        GWARN("unknown radioExternal %s, using HIDL", type);
+    }
+    ext = g_hash_table_lookup(self->radio_ext, dev);
     if (!ext) {
-        SlsiTransport* transport = slsi_transport_hidl_new(dev);
+        SlsiTransport* transport = aidl ? slsi_transport_aidl_new(dev) :
+            slsi_transport_hidl_new(dev);
 
         if (!transport) {
             GWARN("No radioExternal transport on %s", dev);

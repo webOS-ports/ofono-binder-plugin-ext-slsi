@@ -9,7 +9,9 @@ The modem does SIP, IMS-AKA and IPsec itself. On Android, Shannon's IMS
 service (ShannonIms.apk) tells it when and how; this extension does what
 that service does, over the same channel: rild's
 vendor.samsung_slsi.telephony.hardware.radioExternal@1.0::
-IOemSlsiRadioExternal/rilExternal service on /dev/hwbinder.
+IOemSlsiRadioExternal/rilExternal service on /dev/hwbinder (Pixel 6 to 9),
+or its AIDL version, vendor.samsung_slsi.telephony.hardware.radioExternal.
+IOemSlsiRadioExternal/default on /dev/binder (Pixel 10).
 
 What it does
 ------------
@@ -58,13 +60,16 @@ Parameters, all optional:
       Android 16 and 17, panther (Pixel 7), shiba (Pixel 8), tokay
       (Pixel 9), frankel (Pixel 10). 1 for bluejay's Android 12 firmware
       (SD2A.220601.002.B1). See slsi_ids.h for what differs.
+  radioExternal=hidl|aidl
+      hidl (default) up to Pixel 9, aidl for Pixel 10 (frankel, blazer,
+      mustang, rango), whose firmware serves only the AIDL service.
   radioExternalDevice
-      The hwbinder device. Default /dev/hwbinder.
+      The binder device. Default /dev/hwbinder for hidl, /dev/binder for
+      aidl. For aidl, libgbinder's configuration must give /dev/binder
+      the protocol of the firmware's Android version.
 
-Pixel 10 (frankel and its siblings) serves radioExternal as an AIDL
-service (vendor.samsung_slsi.telephony.hardware.radioExternal.
-IOemSlsiRadioExternal/default on /dev/binder), which this extension
-doesn't speak yet. Pixels 6 to 9 serve it on hwbinder as above.
+Pixel 11 has a MediaTek modem and no radioExternal; this extension isn't
+for it.
 
 It needs a libofonobinderpluginext with the IMS data call interface
 (BinderExtIms version 4). With upstream oFono, build with

@@ -1,0 +1,77 @@
+ofono-binder-plugin-ext-slsi
+============================
+
+An ofono-binder-plugin extension for Samsung SLSI (Shannon) modems, as in
+the Google Tensor phones. It gives oFono VoLTE registration, voice calls
+and SMS over IMS through the modem's own IMS stack.
+
+The modem does SIP, IMS-AKA and IPsec itself. On Android, Shannon's IMS
+service (ShannonIms.apk) tells it when and how; this extension does what
+that service does, over the same channel: rild's
+vendor.samsung_slsi.telephony.hardware.radioExternal@1.0::
+IOemSlsiRadioExternal/rilExternal service on /dev/hwbinder.
+
+What it does
+------------
+
+Registration (slsi_ims.c)
+  Starts the modem's IMS stack once the SIM is ready, asks the plugin for
+  the IMS data call when the network supports voice over PS, hands the
+  call's addresses and P-CSCF servers to the modem (AIMS_ADD_PDN_INFO),
+  and reports the modem's registration state.
+
+Calls (slsi_ims_call.c)
+  Dial, answer, reject, hang up, hold, resume, swap, conference (merge),
+  DTMF, consultative transfer and deflection. Speech goes between the
+  modem and the audio DSP, as for a CS call. Emergency numbers, and any
+  call for a minute after the network asks for CS fallback, are left to
+  the plugin's IRadio path. After an SRVCC the calls go to IRadio.
+
+SMS (slsi_ims_sms.c)
+  Sending, receiving, status reports and their acks. Where the modem says
+  an SMS should go over CS, the plugin retries it on IRadio.
+
+Configuration
+-------------
+
+In ofono-binder-plugin's binder.conf, per slot:
+
+  extPlugin=slsi:manufacturer=Google;model=Pixel 6a
+
+Parameters, all optional:
+
+  manufacturer, model, build, product, os
+      The identity in the modem's IMS hidden menu. product defaults to
+      LuneOS, os to Linux.
+  userAgent
+      The SIP User-Agent. Default "<manufacturer> <model> / LuneOS", or
+      "LuneOS".
+  hiddenMenu=minimal|stock
+      minimal (default) sends only the SIP timers and the identity, and
+      leaves the modem's own settings for the rest. stock sends the first
+      part of the menu as Shannon's service does, with its SIP ports,
+      registration expiry and media ports.
+  radioExternalDevice
+      The hwbinder device. Default /dev/hwbinder.
+
+It needs a libofonobinderpluginext with the IMS data call interface
+(BinderExtIms version 4).
+
+Building and testing
+--------------------
+
+  make                  release build
+  make debug            debug build
+  make test             unit tests (unit/), against a fake rild
+
+The unit tests send and read every message byte for byte. Layouts are
+from ShannonIms.apk on bluejay (Pixel 6a) SD2A.220601.002.B1.
+
+Credits
+-------
+
+The registration sequence, the hidden menu and the ADD_PDN_INFO layout
+were checked against omamobile's modem-sit (MIT,
+https://github.com/derekross/omamobile), which registers a Pixel 7 Pro on
+T-Mobile US the same way. Its byte layouts are the expected values in
+unit/test_ims_msg.c (made by unit/gen_expected.py).

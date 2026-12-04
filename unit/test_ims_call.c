@@ -1492,6 +1492,17 @@ test_dtmf(
     g_assert_cmpint(t.completed, == ,1);
     g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
     g_assert_cmpuint(t.tt->frames->len, == ,1);
+
+    /* The next one can't be sent */
+    test_transport_clear(t.tt);
+    t.completed = 0;
+    g_assert(binder_ext_call_send_dtmf(t.call, "12", test_complete,
+        test_destroy, &t));
+    t.tt->fail_send = TRUE;
+    test_respond(&t, SLSI_REQ_AIMS_SEND_DTMF, 0, NULL, 0);
+    t.tt->fail_send = FALSE;
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
     test_cleanup(&t);
 }
 

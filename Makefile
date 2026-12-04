@@ -5,6 +5,10 @@
 # Allow building against an oFono variant.
 OFONO_PKG ?= ofono
 
+# Upstream oFono keeps the watch API in a separate library (ofono-ext),
+# which the plugin then has to link itself.
+OFONO_EXT_PKG ?=
+
 #
 # Required packages
 #
@@ -12,7 +16,7 @@ OFONO_PKG ?= ofono
 # on all platforms.
 #
 
-LDPKGS = libofonobinderpluginext libgbinder-radio libgbinder libglibutil gobject-2.0 glib-2.0
+LDPKGS = $(OFONO_EXT_PKG) libofonobinderpluginext libgbinder-radio libgbinder libglibutil gobject-2.0 glib-2.0
 PKGS = $(OFONO_PKG) $(LDPKGS)
 
 #

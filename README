@@ -55,7 +55,8 @@ Parameters, all optional:
       The hwbinder device. Default /dev/hwbinder.
 
 It needs a libofonobinderpluginext with the IMS data call interface
-(BinderExtIms version 4).
+(BinderExtIms version 4). With upstream oFono, build with
+OFONO_EXT_PKG=ofono-ext so that the plugin links the watch API.
 
 Building and testing
 --------------------

@@ -36,8 +36,10 @@ STATIC_LIB = $(NAME).a
 #
 
 SRC = \
+  slsi_call_msg.c \
   slsi_ext.c \
   slsi_ims.c \
+  slsi_ims_call.c \
   slsi_ims_msg.c \
   slsi_ims_sms.c \
   slsi_msg.c \

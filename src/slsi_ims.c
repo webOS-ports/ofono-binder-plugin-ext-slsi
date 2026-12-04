@@ -863,14 +863,9 @@ slsi_ims_registration_ind(
         reg.text ? reg.text : "");
 
     if (reg.state == SLSI_REG_VOLTE_REGISTERED) {
-        guint features = reg.features;
-
-        if (reg.status == SLSI_REG_STATUS_LIMITED) {
-            features &= ~SLSI_FEATURE_SMSIP;
-        }
         self->retry_ms = self->retry_min_ms;
-        slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_REGISTERED, features,
-            TRUE);
+        slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_REGISTERED,
+            reg.features, TRUE);
     } else if (reg.state == SLSI_REG_VOLTE_NOT_REGISTERED) {
         if (self->deregistering) {
             slsi_ims_dereg_done(self);

@@ -38,6 +38,8 @@ static const char* test_addr2[] = { "10.20.30.41/24", NULL };
 static const char* test_dns[] = { "8.8.8.8", NULL };
 static const char* test_pcscf[] = { "10.1.1.1", NULL };
 static const char* test_pcscf2[] = { "10.1.1.2", NULL };
+static const char* test_addr6[] = { "2607:fb90:1:2::3/64", NULL };
+static const char* test_pcscf6[] = { "fd00:976a::9", NULL };
 
 static
 void
@@ -403,6 +405,56 @@ test_pcscf_later(
     g_assert(test_wanted(&t));
     g_assert_cmpint(test_state(&t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
     g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,1);
+    test_cleanup(&t);
+}
+
+static
+void
+test_ipv6(
+    void)
+{
+    Test t;
+    gsize len;
+    const guint8* d;
+
+    /* An IPv6 call with an IPv6 P-CSCF only, as T-Mobile's */
+    test_start(&t);
+    test_set_call(&t, test_addr6, test_pcscf6);
+    g_assert_cmpint(test_state(&t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    d = test_payload(&t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len);
+    g_assert_cmpuint(len, == ,663 + 16);
+    g_assert_cmpuint(d[1], == ,SLSI_IP_V6);
+    g_assert_cmpuint(d[39], == ,0);
+    g_assert_cmpuint(d[40], == ,1);
+    test_cleanup(&t);
+}
+
+static
+void
+test_disconnect_add_pdn(
+    void)
+{
+    Test t;
+
+    /* rild goes with AIMS_ADD_PDN_INFO pending: that's no rejection */
+    test_start(&t);
+    test_set_call(&t, test_addr, test_pcscf);
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,1);
+    test_transport_set_connected(t.tt, FALSE);
+    test_transport_clear(t.tt);
+    test_transport_set_connected(t.tt, TRUE);
+    test_respond(&t, SLSI_REQ_AIMS_STACK_STOP_REQ, 0);
+    test_respond(&t, SLSI_REQ_AIMS_XCAPM_STOP_REQ, 0);
+    test_respond(&t, SLSI_REQ_AIMS_STACK_START_REQ, 0);
+    /* Registers again on the call at once, no back-off */
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,1);
+    test_respond_data(&t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, support_lte,
+        sizeof(support_lte));
+    g_assert(test_wanted(&t));
     test_cleanup(&t);
 }
 
@@ -899,6 +951,8 @@ main(
     g_test_add_func(TEST_("not_ready"), test_not_ready);
     g_test_add_func(TEST_("no_pcscf"), test_no_pcscf);
     g_test_add_func(TEST_("pcscf_later"), test_pcscf_later);
+    g_test_add_func(TEST_("ipv6"), test_ipv6);
+    g_test_add_func(TEST_("disconnect_add_pdn"), test_disconnect_add_pdn);
     g_test_add_func(TEST_("rejected"), test_rejected);
     g_test_add_func(TEST_("retrying"), test_retrying);
     g_test_add_func(TEST_("add_pdn_failed"), test_add_pdn_failed);

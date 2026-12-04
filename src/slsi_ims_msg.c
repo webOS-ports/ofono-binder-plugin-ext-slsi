@@ -403,6 +403,8 @@ slsi_ims_pdn_info_parse(
                 memcpy(pdn->addr6, buf, 16);
             }
             break;
+        default:
+            break;
         }
     }
     for (s = dnses; s && *s; s++) {
@@ -416,6 +418,8 @@ slsi_ims_pdn_info_parse(
             if (n_dns6 < 2) {
                 memcpy(pdn->dns6[n_dns6++], buf, 16);
             }
+            break;
+        default:
             break;
         }
     }
@@ -431,6 +435,8 @@ slsi_ims_pdn_info_parse(
                 memcpy(pdn->pcscf6[pdn->n_pcscf6++], buf, 16);
             }
             break;
+        default:
+            break;
         }
     }
     return pdn->ip_type != 0;
@@ -442,8 +448,8 @@ slsi_ims_pdn_info_equal_pcscf(
     const SlsiPdnInfo* b)
 {
     return a->n_pcscf4 == b->n_pcscf4 && a->n_pcscf6 == b->n_pcscf6 &&
-        !memcmp(a->pcscf4, b->pcscf4, 4 * a->n_pcscf4) &&
-        !memcmp(a->pcscf6, b->pcscf6, 16 * a->n_pcscf6);
+        !memcmp(a->pcscf4, b->pcscf4, sizeof(a->pcscf4[0]) * a->n_pcscf4) &&
+        !memcmp(a->pcscf6, b->pcscf6, sizeof(a->pcscf6[0]) * a->n_pcscf6);
 }
 
 gboolean

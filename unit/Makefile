@@ -35,7 +35,7 @@ CFLAGS = -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
 LIBS = $(shell pkg-config --libs $(PKGS))
 
 BUILD_DIR = build
-COMMON = $(SRC:%.c=../src/%.c) fake_transport.c
+COMMON = $(SRC:%.c=../src/%.c) fake_transport.c fake_prop.c
 
 all: $(TESTS)
 

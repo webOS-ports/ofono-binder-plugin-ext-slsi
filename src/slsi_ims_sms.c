@@ -15,6 +15,7 @@
 
 #include "slsi_ims_sms.h"
 #include "slsi_ids.h"
+#include "slsi_prop.h"
 #include "slsi_sms_msg.h"
 
 #include <binder_ext_sms_impl.h>
@@ -81,6 +82,8 @@ static guint slsi_ims_sms_signals[SIGNAL_COUNT] = { 0 };
 
 /* TP-FCS: unspecified error */
 #define ACK_CAUSE_UNSPECIFIED 0xff
+/* Set by rild from the SIM; Shannon's IMS service reads it (ImsSms) */
+#define SLSI_SMS_SMSC_PROP "vendor.ril.sms.sim%d.smsc"
 
 static
 void
@@ -288,6 +291,16 @@ slsi_ims_sms_report_ind(
  * BinderExtSmsInterface
  *==========================================================================*/
 
+/* What slsi_sms_msg_send() takes as an SC address, rather than none */
+static
+gboolean
+slsi_ims_sms_sca_ok(
+    const guint8* sca,
+    gsize sca_len)
+{
+    return sca && sca_len >= 2 && sca[0] >= 1 && sca[0] < sca_len;
+}
+
 static
 guint
 slsi_ims_sms_send(
@@ -306,7 +319,9 @@ slsi_ims_sms_send(
      * The plugin passes the SC address octets of the PDU, length octet
      * first, as a string, or NULL for none.
      */
-    const gsize sca_len = smsc ? strlen(smsc) : 0;
+    const guint8* sca = (const guint8*)smsc;
+    gsize sca_len = smsc ? strlen(smsc) : 0;
+    guint8 sim_sca[SLSI_SMS_SCA_MAX + 1];
     const SLSI_REQ req = (flags & BINDER_EXT_SMS_SEND_EXPECT_MORE) ?
         SLSI_REQ_AIMS_SEND_EXPECT_MORE : SLSI_REQ_AIMS_SEND_SMS;
     GBytes* bytes;
@@ -318,8 +333,25 @@ slsi_ims_sms_send(
         WARN_(self, "can't send a %u byte SMS", (guint)pdu_len);
         return 0;
     }
+    if (!slsi_ims_sms_sca_ok(sca, sca_len)) {
+        /*
+         * oFono leaves the SC address to the SIM (or strlen() stopped at
+         * a 0x00 octet of it). Over IMS the modem addresses the message
+         * to the SC itself and refuses it with none (GENERIC_FAILURE,
+         * T-Mobile US, Dec 2026), so do as Shannon's IMS service: use the
+         * SIM's, which rild keeps in vendor.ril.sms.sim<slot>.smsc.
+         */
+        char* key = g_strdup_printf(SLSI_SMS_SMSC_PROP, self->slot);
+        char* number = slsi_prop_get(key);
+
+        DBG_(self, "SC address from %s%s", key, number ? "" : ": not set");
+        sca_len = slsi_sms_sca_from_number(number, sim_sca);
+        sca = sim_sca;
+        g_free(number);
+        g_free(key);
+    }
     bytes = slsi_sms_msg_send(slsi_radio_ext_protocol(self->ext),
-        (const guint8*)smsc, sca_len, pdu, pdu_len);
+        sca, sca_len, pdu, pdu_len);
     data = g_bytes_get_data(bytes, &len);
     send = g_new0(SlsiImsSmsSend, 1);
     send->self = self;

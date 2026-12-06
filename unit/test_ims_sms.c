@@ -17,6 +17,7 @@
 #include "slsi_sms_msg.h"
 #include "slsi_ids.h"
 #include "fake_transport.h"
+#include "fake_prop.h"
 
 #include <string.h>
 
@@ -103,6 +104,65 @@ test_msg_send(
     g_assert_cmpuint(d2[259], == ,0);
     g_bytes_unref(b);
     g_bytes_unref(b2);
+}
+
+/* T-Mobile US's SC address: its BCD holds a 0x00 octet */
+static const guint8 test_tmo_sca[] = { 0x07, 0x91, 0x21, 0x60, 0x13, 0x03,
+    0x00, 0xf4 };
+
+static
+void
+test_sca_check(
+    const char* number,
+    const guint8* expect,
+    gsize expect_len)
+{
+    guint8 out[SLSI_SMS_SCA_MAX + 1];
+    gsize i;
+
+    memset(out, 0x55, sizeof(out));
+    g_assert_cmpuint(slsi_sms_sca_from_number(number, out), == ,expect_len);
+    g_assert(!memcmp(out, expect, expect_len));
+    for (i = expect_len; i < sizeof(out); i++) {
+        g_assert_cmpuint(out[i], == ,0);
+    }
+}
+
+static
+void
+test_msg_sca(
+    void)
+{
+    static const guint8 none[] = { 0x01, 0x81 };
+    static const guint8 plus[] = { 0x01, 0x91 };
+    static const guint8 even[] = { 0x03, 0x81, 0x21, 0x43 };
+    static const guint8 odd[] = { 0x03, 0x81, 0x21, 0xf3 };
+    static const guint8 star[] = { 0x03, 0x91, 0x13, 0xba };
+    static const guint8 two_plus[] = { 0x02, 0x91, 0x21 };
+    static const guint8 late_plus[] = { 0x02, 0x81, 0x21 };
+    guint8 longest[SLSI_SMS_SCA_MAX + 1];
+
+    test_sca_check("+12063130004", test_tmo_sca, sizeof(test_tmo_sca));
+    /* Formatting is not part of the network portion */
+    test_sca_check("+1 (206) 313-0004", test_tmo_sca, sizeof(test_tmo_sca));
+    test_sca_check(NULL, none, sizeof(none));
+    test_sca_check("", none, sizeof(none));
+    test_sca_check("+", plus, sizeof(plus));
+    test_sca_check("1234", even, sizeof(even));
+    test_sca_check("123", odd, sizeof(odd));
+    test_sca_check("+31*#", star, sizeof(star));
+    /* A pause or wait ends it */
+    test_sca_check("123,456", odd, sizeof(odd));
+    test_sca_check("123;456", odd, sizeof(odd));
+    /* Only a leading '+' counts */
+    test_sca_check("+1+2", two_plus, sizeof(two_plus));
+    test_sca_check("1+2", late_plus, sizeof(late_plus));
+    /* At most 22 digits after the type of address */
+    memset(longest, 0x11, sizeof(longest));
+    longest[0] = SLSI_SMS_SCA_MAX;
+    longest[1] = 0x81;
+    test_sca_check("111111111111111111111111111111", longest,
+        sizeof(longest));
 }
 
 static
@@ -346,6 +406,82 @@ test_sent(
     f = test_transport_find(t.tt, SLSI_REQ_AIMS_SEND_SMS);
     g_assert(f);
     g_assert_cmpuint(g_bytes_get_size(f->data), == ,260);
+    test_cleanup(&t);
+}
+
+/*
+ * oFono leaves the SC address to the SIM: the one rild keeps for it goes
+ * out, as Shannon's IMS service sends it
+ */
+static
+void
+test_sim_smsc(
+    void)
+{
+    /* strlen() of T-Mobile's SC address octets stops at its 0x00 */
+    static const char cut[] = { 0x07, (char)0x91, 0x21, 0x60, 0x13, 0x03,
+        0x00 };
+    static const char given[] = { 0x03, (char)0x91, 0x13, 0x56, 0x00 };
+    Test t;
+    const TestFrame* f;
+    const guint8* d;
+
+    fake_prop_set("vendor.ril.sms.sim0.smsc", "+12063130004");
+    fake_prop_set("vendor.ril.sms.sim1.smsc", "+3165");
+    test_init(&t);
+    g_assert(test_send(&t, NULL, BINDER_EXT_SMS_SEND_NO_FLAGS));
+    f = test_transport_find(t.tt, SLSI_REQ_AIMS_SEND_SMS);
+    g_assert(f);
+    d = g_bytes_get_data(f->data, NULL);
+    /* Without the length octet */
+    g_assert_cmpuint(d[0], == ,sizeof(test_tmo_sca) - 1);
+    g_assert(!memcmp(d + 1, test_tmo_sca + 1, sizeof(test_tmo_sca) - 1));
+    g_assert_cmpuint(d[sizeof(test_tmo_sca)], == ,0);
+    test_cleanup(&t);
+
+    /* One cut short is no SC address either */
+    test_init(&t);
+    g_assert(test_send(&t, cut, BINDER_EXT_SMS_SEND_NO_FLAGS));
+    f = test_transport_find(t.tt, SLSI_REQ_AIMS_SEND_SMS);
+    d = g_bytes_get_data(f->data, NULL);
+    g_assert_cmpuint(d[0], == ,sizeof(test_tmo_sca) - 1);
+    g_assert(!memcmp(d + 1, test_tmo_sca + 1, sizeof(test_tmo_sca) - 1));
+    test_cleanup(&t);
+
+    /* One that oFono gives wins */
+    test_init(&t);
+    g_assert(test_send(&t, given, BINDER_EXT_SMS_SEND_NO_FLAGS));
+    f = test_transport_find(t.tt, SLSI_REQ_AIMS_SEND_SMS);
+    d = g_bytes_get_data(f->data, NULL);
+    g_assert_cmpuint(d[0], == ,3);
+    g_assert_cmpuint(d[1], == ,0x91);
+    g_assert_cmpuint(d[2], == ,0x13);
+    g_assert_cmpuint(d[3], == ,0x56);
+    test_cleanup(&t);
+
+    /* The slot's own property */
+    test_init(&t);
+    binder_ext_sms_unref(t.sms);
+    t.sms = slsi_ims_sms_new(t.ext, 1, "test");
+    g_assert(test_send(&t, NULL, BINDER_EXT_SMS_SEND_NO_FLAGS));
+    f = test_transport_find(t.tt, SLSI_REQ_AIMS_SEND_SMS);
+    d = g_bytes_get_data(f->data, NULL);
+    g_assert_cmpuint(d[0], == ,3);
+    g_assert_cmpuint(d[1], == ,0x91);
+    g_assert_cmpuint(d[2], == ,0x13);
+    g_assert_cmpuint(d[3], == ,0x56);
+    g_assert_cmpuint(d[4], == ,0);
+    test_cleanup(&t);
+
+    /* None set: a bare type of number, as before */
+    fake_prop_clear();
+    test_init(&t);
+    g_assert(test_send(&t, NULL, BINDER_EXT_SMS_SEND_NO_FLAGS));
+    f = test_transport_find(t.tt, SLSI_REQ_AIMS_SEND_SMS);
+    d = g_bytes_get_data(f->data, NULL);
+    g_assert_cmpuint(d[0], == ,1);
+    g_assert_cmpuint(d[1], == ,0x81);
+    g_assert_cmpuint(d[2], == ,0);
     test_cleanup(&t);
 }
 
@@ -699,11 +835,13 @@ main(
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func(TEST_("msg_send"), test_msg_send);
+    g_test_add_func(TEST_("msg_sca"), test_msg_sca);
     g_test_add_func(TEST_("msg_status"), test_msg_status);
     g_test_add_func(TEST_("msg_result"), test_msg_result);
     g_test_add_func(TEST_("msg_new"), test_msg_new);
     g_test_add_func(TEST_("msg_ack"), test_msg_ack);
     g_test_add_func(TEST_("sent"), test_sent);
+    g_test_add_func(TEST_("sim_smsc"), test_sim_smsc);
     g_test_add_func(TEST_("expect_more"), test_expect_more);
     g_test_add_func(TEST_("errors"), test_errors);
     g_test_add_func(TEST_("status_errors"), test_status_errors);

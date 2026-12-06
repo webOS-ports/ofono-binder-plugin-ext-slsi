@@ -59,6 +59,17 @@ GBytes* slsi_sms_msg_send(SLSI_PROTOCOL protocol,
     const guint8* sca, gsize sca_len,
     const guint8* tpdu, gsize tpdu_len);
 
+/*
+ * The SC address of a number such as "+12063130004", as Android's
+ * PhoneNumberUtils.networkPortionToCalledPartyBCDWithLength() builds it
+ * for Shannon's IMS service from vendor.ril.sms.sim<slot>.smsc: a length
+ * octet, the type of address (0x91 with a leading '+', else 0x81), then
+ * the digits two to an octet. Writes at most SLSI_SMS_SCA_MAX + 1 bytes
+ * to out and returns how many; an empty number gives the type alone.
+ */
+gsize slsi_sms_sca_from_number(const char* number,
+    guint8 out[SLSI_SMS_SCA_MAX + 1]);
+
 typedef struct slsi_sms_send_result {
     guint msg_ref;
     int error_code;

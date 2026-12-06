@@ -16,6 +16,8 @@
 #include "slsi_sms_msg.h"
 #include "slsi_msg.h"
 
+#include <string.h>
+
 SLSI_SMS_STATUS
 slsi_sms_status(
     int error_code)
@@ -68,6 +70,57 @@ slsi_sms_msg_send(
     }
     data = slsi_writer_free(&w, &n);
     return g_bytes_new_take(data, n);
+}
+
+static
+int
+slsi_sms_bcd_digit(
+    char c)
+{
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    } else if (c == '*') {
+        return 0x0a;
+    } else if (c == '#') {
+        return 0x0b;
+    } else {
+        return -1;
+    }
+}
+
+gsize
+slsi_sms_sca_from_number(
+    const char* number,
+    guint8 out[SLSI_SMS_SCA_MAX + 1])
+{
+    /* After the type of address, two digits to an octet */
+    const guint max_digits = (SLSI_SMS_SCA_MAX - 1) * 2;
+    gboolean intl = FALSE;
+    guint ndigits = 0;
+    const char* p;
+
+    memset(out, 0, SLSI_SMS_SCA_MAX + 1);
+    /*
+     * The network portion: digits, '*' and '#', and a '+' only before
+     * any of them (PhoneNumberUtils.extractNetworkPortion). A pause or
+     * wait (',' ';') ends it; anything else is left out.
+     */
+    for (p = number ? number : ""; *p && *p != ',' && *p != ';'; p++) {
+        const int d = slsi_sms_bcd_digit(*p);
+
+        if (*p == '+' && !intl && !ndigits) {
+            intl = TRUE;
+        } else if (d >= 0 && ndigits < max_digits) {
+            out[2 + ndigits / 2] |= (ndigits & 1) ? (d << 4) : d;
+            ndigits++;
+        }
+    }
+    if (ndigits & 1) {
+        out[2 + ndigits / 2] |= 0xf0;
+    }
+    out[1] = intl ? 0x91 : 0x81;
+    out[0] = 1 + (ndigits + 1) / 2;
+    return 1 + out[0];
 }
 
 gboolean

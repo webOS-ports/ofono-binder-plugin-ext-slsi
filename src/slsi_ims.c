@@ -15,11 +15,19 @@
 
 #include "slsi_ims.h"
 #include "slsi_ids.h"
+#include "slsi_wifi.h"
 
 #include <binder_ext_ims_impl.h>
 
 #include <gutil_log.h>
 #include <gutil_misc.h>
+
+#include <gio/gio.h>
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
 
 /*
  * What Shannon's IMS service does on Android 12 (ShannonIms.apk, its
@@ -46,12 +54,30 @@
  *
  * A radio that becomes unavailable (a modem reset) and comes back starts
  * over from 1; so does rild.
+ *
+ * VoWiFi, cellular first and no handover: luneos-vowifi keeps an ePDG
+ * tunnel up over Wi-Fi and describes it in ims.env, unless our hold file
+ * says IMS is on LTE (wanted there, or its data call up). With the tunnel
+ * there and no LTE IMS data call, steps 4-6 run on the tunnel instead:
+ * AIMS_COMMON_IMS_SVC_INFO first, AIMS_ADD_PDN_INFO with imsNetType 2
+ * (Shannon's service, section 1 of SPEC-wifi), and the modem's IMS
+ * traffic goes through the vendor's wfc-pkt-router. It stays on Wi-Fi
+ * until the tunnel goes.
  */
 
 #define RETRY_MIN_MS    (30 * 1000)
 #define RETRY_MAX_MS    (30 * 60 * 1000)
 #define DEREG_MS        (6 * 1000)
 #define STACK_RETRY_MS  (10 * 1000)
+
+#define VOWIFI_ENV      "ims.env"
+#define VOWIFI_HOLD     "hold"
+#define VOWIFI_PENDING  "pending"
+#define VOWIFI_HANDOVER "handover"
+/* For the tunnel or LTE's data call to come up (luneos-vowifi waits up to
+ * 60 s between tries and gives IKE 60 s), and between handovers */
+#define HO_WIFI_MS      (150 * 1000)
+#define HO_RETRY_MS     (5 * 60 * 1000)
 
 /* IMS_SUPPORT_SERVICE: Shannon's conn/RadioAccessTech and reg states */
 #define RAT_LTE         14
@@ -68,6 +94,9 @@
 /* VoLTE, SMS over IP, on mobile data */
 #define OFFERING (SLSI_FEATURE_VOLTE | SLSI_FEATURE_SMSIP | \
     SLSI_FEATURE_MOBILE_DATA)
+/* The same over Wi-Fi (Shannon's ImsCapability.getBitMask for Wi-Fi) */
+#define OFFERING_WIFI (SLSI_FEATURE_VOLTE | SLSI_FEATURE_SMSIP | \
+    SLSI_FEATURE_WIFI_DATA)
 
 typedef enum slsi_stack_state {
     STACK_NONE,         /* radioExternal isn't there */
@@ -77,6 +106,12 @@ typedef enum slsi_stack_state {
     STACK_STARTING,
     STACK_STARTED
 } SLSI_STACK_STATE;
+
+typedef enum slsi_ho_state {
+    HO_NONE,
+    HO_TO_WIFI,         /* waiting for the tunnel, with LTE's address */
+    HO_TO_LTE           /* waiting for LTE's IMS data call */
+} SLSI_HO_STATE;
 
 typedef enum slsi_pdn_state {
     PDN_NONE,           /* the modem doesn't know about a PDN */
@@ -145,6 +180,27 @@ typedef struct slsi_ims {
     guint last_result_id;
     GSList* results;
     guint results_id;
+
+    char* vowifi_env;
+    char* vowifi_hold;
+    GFileMonitor* vowifi_monitor;
+    gulong vowifi_monitor_id;
+    gboolean have_tunnel;
+    SlsiWifiTunnel tunnel;
+    gboolean on_wifi;           /* steps 4-6 run on the tunnel */
+    gboolean holding;
+    gboolean wifi_preferred;
+    char* vowifi_pending;
+    char* vowifi_handover;
+    GFileMonitor* pending_monitor;
+    gulong pending_monitor_id;
+    gboolean tunnel_pending;    /* luneos-vowifi waits for our hold only */
+    SLSI_HO_STATE ho;
+    guint ho_id;                /* its timeout */
+    guint ho_retry_id;          /* no handover until it fires */
+    guint ho_ms;
+    guint ho_retry_ms;
+    guint reg_net;              /* SET_IMS_REGISTRATION_STATE's last rat */
 } SlsiIms;
 
 static void slsi_ims_iface_init(BinderExtImsInterface* iface);
@@ -173,6 +229,18 @@ static void slsi_ims_update(SlsiIms* self);
 static gboolean slsi_ims_stack_retry(gpointer user_data);
 static void slsi_ims_send_pdn(SlsiIms* self);
 static void slsi_ims_start_pdn(SlsiIms* self);
+static void slsi_ims_update_wifi(SlsiIms* self);
+static void slsi_ims_update_hold(SlsiIms* self);
+static void slsi_ims_ho_end(SlsiIms* self, gboolean retry_later);
+static void slsi_ims_ho_done(SlsiIms* self, const SlsiPdnInfo* pdn);
+
+static
+guint
+slsi_ims_net_type(
+    SlsiIms* self)
+{
+    return self->on_wifi ? SLSI_IMS_NET_WIFI : SLSI_IMS_NET_CELLULAR;
+}
 
 static
 void
@@ -258,19 +326,25 @@ slsi_ims_set_state(
 {
     const gboolean was = (self->state == BINDER_EXT_IMS_STATE_REGISTERED);
     const gboolean is = (state == BINDER_EXT_IMS_STATE_REGISTERED);
+    const guint net = is ? slsi_ims_net_type(self) : 0;
 
+    /* After a handover the modem hears about the new RAT, too */
+    if (tell_modem && (was != is || net != self->reg_net)) {
+        self->reg_net = net;
+        slsi_ims_send(self, SLSI_REQ_SET_IMS_REGISTRATION_STATE,
+            "SET_IMS_REGISTRATION_STATE",
+            slsi_ims_msg_registration_state_net(is, net));
+    } else if (!tell_modem) {
+        self->reg_net = net;
+    }
     if (self->state != state || self->features != features) {
         self->state = state;
         self->features = features;
-        INFO_(self, "IMS %s, features 0x%02x",
+        INFO_(self, "IMS %s%s, features 0x%02x",
             is ? "registered" :
             state == BINDER_EXT_IMS_STATE_REGISTERING ? "registering" :
-            "not registered", features);
-        if (was != is && tell_modem) {
-            slsi_ims_send(self, SLSI_REQ_SET_IMS_REGISTRATION_STATE,
-                "SET_IMS_REGISTRATION_STATE",
-                slsi_ims_msg_registration_state(is));
-        }
+            "not registered", (is && self->on_wifi) ? " over Wi-Fi" : "",
+            features);
         slsi_ims_emit(self);
     }
 }
@@ -293,11 +367,15 @@ void
 slsi_ims_update_wanted(
     SlsiIms* self)
 {
+    gboolean wanted;
+
+    slsi_ims_update_wifi(self);
     /*
      * Once the call is up, it stays as long as we want to be registered:
-     * the network takes it down if it has to.
+     * the network takes it down if it has to. Not while IMS is on Wi-Fi.
      */
-    const gboolean wanted = self->stack == STACK_STARTED &&
+    wanted = self->stack == STACK_STARTED &&
+        (!self->on_wifi || self->ho == HO_TO_LTE) &&
         !self->radio_unavailable && self->sim_ready && !self->blocked &&
         (self->registration_on || self->deregistering) &&
         (self->have_call || slsi_ims_service_ok(self));
@@ -307,6 +385,7 @@ slsi_ims_update_wanted(
         DBG_(self, "IMS data call %swanted", wanted ? "" : "not ");
         slsi_ims_emit(self);
     }
+    slsi_ims_update_hold(self);
 }
 
 static
@@ -360,7 +439,8 @@ slsi_ims_del_pdn(
     slsi_ims_cancel(self, &self->pdn_req);
     if (self->pdn_state == PDN_SENT || self->pdn_state == PDN_SENDING) {
         slsi_ims_send(self, SLSI_REQ_AIMS_DEL_PDN_INFO, "AIMS_DEL_PDN_INFO",
-            slsi_ims_msg_del_pdn_info(by_network));
+            slsi_ims_msg_del_pdn_info_net(slsi_ims_net_type(self),
+                by_network));
     }
     self->pdn_state = PDN_NONE;
 }
@@ -421,6 +501,7 @@ slsi_ims_forget(
     SlsiIms* self)
 {
     slsi_ims_cancel_all(self);
+    slsi_ims_ho_end(self, FALSE);
     self->deregistering = FALSE;
     self->pdn_state = PDN_NONE;
     self->menu_sent = FALSE;
@@ -689,6 +770,35 @@ slsi_ims_menu_resp(
     slsi_ims_send_pdn(self);
 }
 
+/*
+ * AIMS_ADD_PDN_INFO for this PDN. Over Wi-Fi, Shannon's service first says
+ * that the registration isn't over another SIM's data (and, in protocol 2,
+ * that Wi-Fi calling is on), before every one of them.
+ */
+static
+GBytes*
+slsi_ims_add_pdn_bytes(
+    SlsiIms* self,
+    SLSI_ADD_PDN_KIND kind)
+{
+    if (self->on_wifi) {
+        const SLSI_PROTOCOL protocol = slsi_radio_ext_protocol(self->ext);
+
+        if (protocol >= SLSI_PROTOCOL_2) {
+            slsi_ims_send(self, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO,
+                "AIMS_COMMON_IMS_SVC_INFO (Wi-Fi calling)",
+                slsi_ims_msg_common_svc_info(SLSI_COMMON_SVC_WFC_ENABLE, 1));
+        }
+        slsi_ims_send(self, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO,
+            "AIMS_COMMON_IMS_SVC_INFO",
+            slsi_ims_msg_common_svc_info(SLSI_COMMON_SVC_VOMOBILE, 0));
+        return slsi_ims_msg_add_pdn_info_wifi(&self->pdn, kind,
+            OFFERING_WIFI, &self->tunnel.access, protocol);
+    } else {
+        return slsi_ims_msg_add_pdn_info(&self->pdn, kind, OFFERING);
+    }
+}
+
 /* The next of: the hidden menu, the OMA-DM menu, AIMS_ADD_PDN_INFO */
 static
 void
@@ -710,11 +820,11 @@ slsi_ims_send_pdn(
         bytes = slsi_ims_msg_oma_dm();
         resp = slsi_ims_menu_resp;
     } else {
-        INFO_(self, "AIMS_ADD_PDN_INFO, %u + %u P-CSCF", self->pdn.n_pcscf4,
+        INFO_(self, "AIMS_ADD_PDN_INFO%s, %u + %u P-CSCF",
+            self->on_wifi ? " over Wi-Fi" : "", self->pdn.n_pcscf4,
             self->pdn.n_pcscf6);
         req = SLSI_REQ_AIMS_ADD_PDN_INFO;
-        bytes = slsi_ims_msg_add_pdn_info(&self->pdn, SLSI_ADD_PDN_INITIAL,
-            OFFERING);
+        bytes = slsi_ims_add_pdn_bytes(self, SLSI_ADD_PDN_INITIAL);
         resp = slsi_ims_add_pdn_resp;
     }
     self->pdn_req = slsi_ims_request(self, req, bytes, resp);
@@ -750,6 +860,21 @@ slsi_ims_data_call_gone(
 {
     INFO_(self, "IMS data call gone");
     self->have_call = FALSE;
+    if (self->ho == HO_TO_WIFI) {
+        /*
+         * The network moves the PDN to the ePDG, and may end it on LTE
+         * before the tunnel is up here: the modem keeps it meanwhile, and
+         * the handover's timeout gives up on it.
+         */
+        DBG_(self, "waiting for the tunnel to take it over");
+        slsi_ims_update_wanted(self);
+        return;
+    }
+    if (self->on_wifi) {
+        /* One left over from before: the modem's PDN is the tunnel */
+        slsi_ims_update_wanted(self);
+        return;
+    }
     /* If we still wanted it, the network took it */
     slsi_ims_del_pdn(self, self->wanted);
     if (self->deregistering) {
@@ -772,6 +897,20 @@ slsi_ims_data_call_changed(
     if (!slsi_ims_pdn_info_parse(&pdn, call->addresses, call->dnses,
         call->pcscf)) {
         WARN_(self, "IMS data call %d has no address", call->cid);
+    }
+    if (self->on_wifi) {
+        self->have_call = TRUE;
+        if (self->ho == HO_TO_LTE) {
+            INFO_(self, "IMS data call %d on %s for the handover", call->cid,
+                call->ifname);
+            self->on_wifi = FALSE;
+            slsi_ims_ho_done(self, &pdn);
+        } else {
+            /* Not wanted, and not for the modem: it registers over Wi-Fi */
+            DBG_(self, "IMS data call %d while on Wi-Fi", call->cid);
+        }
+        slsi_ims_update_wanted(self);
+        return;
     }
     if (!self->have_call) {
         INFO_(self, "IMS data call %d on %s", call->cid, call->ifname);
@@ -814,6 +953,321 @@ slsi_ims_data_call_changed(
         self->pdn = pdn;
     }
     slsi_ims_update_wanted(self);
+}
+
+/*==========================================================================*
+ * VoWiFi
+ *==========================================================================*/
+
+/*
+ * Handovers, Shannon's service's way (SPEC-wifi section 3). To Wi-Fi:
+ * AIMS_HO_TO_WIFI_READY, then the tunnel comes up asking the ePDG for
+ * LTE's addresses (luneos-vowifi reads them from our handover file).
+ * With them, AIMS_ADD_PDN_INFO says it's the same PDN on Wi-Fi and the
+ * registration carries on; with others, the modem registers again. To
+ * LTE: the LTE IMS data call comes up while the tunnel is still there,
+ * then the same. The plugin has no way to ask LTE for the tunnel's
+ * address, so that is usually a new registration.
+ */
+
+static
+void
+slsi_ims_ho_file(
+    SlsiIms* self,
+    const SlsiPdnInfo* pdn)
+{
+    if (pdn) {
+        GString* buf = g_string_new(NULL);
+        GError* error = NULL;
+        char addr[INET6_ADDRSTRLEN];
+
+        if ((pdn->ip_type & SLSI_IP_V4) &&
+            inet_ntop(AF_INET, pdn->addr4, addr, sizeof(addr))) {
+            g_string_append_printf(buf, "VOWIFI_HO_VIP4=%s\n", addr);
+        }
+        if ((pdn->ip_type & SLSI_IP_V6) &&
+            inet_ntop(AF_INET6, pdn->addr6, addr, sizeof(addr))) {
+            g_string_append_printf(buf, "VOWIFI_HO_VIP6=%s\n", addr);
+        }
+        if (!g_file_set_contents_full(self->vowifi_handover, buf->str, -1,
+            G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error)) {
+            WARN_(self, "%s", error->message);
+            g_error_free(error);
+        }
+        g_string_free(buf, TRUE);
+    } else if (self->vowifi_handover && unlink(self->vowifi_handover) &&
+        errno != ENOENT) {
+        WARN_(self, "%s: %s", self->vowifi_handover, strerror(errno));
+    }
+}
+
+static
+gboolean
+slsi_ims_ho_retry(
+    gpointer user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->ho_retry_id = 0;
+    slsi_ims_update_wanted(self);
+    return G_SOURCE_REMOVE;
+}
+
+static
+void
+slsi_ims_ho_end(
+    SlsiIms* self,
+    gboolean retry_later)
+{
+    gutil_source_clear(&self->ho_id);
+    if (self->ho == HO_TO_WIFI) {
+        slsi_ims_ho_file(self, NULL);
+    }
+    self->ho = HO_NONE;
+    if (retry_later) {
+        gutil_source_clear(&self->ho_retry_id);
+        self->ho_retry_id = g_timeout_add(self->ho_retry_ms,
+            slsi_ims_ho_retry, self);
+    }
+}
+
+static
+gboolean
+slsi_ims_ho_timeout(
+    gpointer user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->ho_id = 0;
+    if (self->ho == HO_TO_WIFI) {
+        WARN_(self, "no Wi-Fi tunnel for the handover");
+        slsi_ims_send(self, SLSI_REQ_AIMS_HO_TO_WIFI_READY,
+            "AIMS_HO_TO_WIFI_READY (failed)",
+            slsi_ims_msg_ho_to_wifi_ready(SLSI_HO_TO_WIFI_FAILED));
+        if (!self->have_call) {
+            /* LTE's PDN went meanwhile: gone for good */
+            slsi_ims_del_pdn(self, TRUE);
+            slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED,
+                0, TRUE);
+        }
+    } else {
+        WARN_(self, "no LTE IMS data call for the handover");
+    }
+    slsi_ims_ho_end(self, TRUE);
+    slsi_ims_update_wanted(self);
+    return G_SOURCE_REMOVE;
+}
+
+/* AIMS_ADD_PDN_INFO for the same PDN, on the RAT on_wifi says */
+static
+void
+slsi_ims_ho_add_pdn(
+    SlsiIms* self,
+    const SlsiPdnInfo* pdn)
+{
+    self->pdn = *pdn;
+    slsi_ims_cancel(self, &self->pdn_req);
+    self->pdn_state = PDN_SENDING;
+    INFO_(self, "AIMS_ADD_PDN_INFO, handover to %s",
+        self->on_wifi ? "Wi-Fi" : "LTE");
+    self->pdn_req = slsi_ims_request(self, SLSI_REQ_AIMS_ADD_PDN_INFO,
+        slsi_ims_add_pdn_bytes(self, SLSI_ADD_PDN_HANDOVER),
+        slsi_ims_add_pdn_resp);
+}
+
+/* The handover's new PDN is there: on_wifi is already its RAT's */
+static
+void
+slsi_ims_ho_done(
+    SlsiIms* self,
+    const SlsiPdnInfo* pdn)
+{
+    slsi_ims_ho_end(self, FALSE);
+    if (slsi_ims_pdn_info_equal_addr(&self->pdn, pdn)) {
+        slsi_ims_ho_add_pdn(self, pdn);
+    } else {
+        /* As Shannon's service: imsNetType is already the new RAT's */
+        INFO_(self, "a new address on %s: registering again",
+            self->on_wifi ? "Wi-Fi" : "LTE");
+        slsi_ims_del_pdn(self, FALSE);
+        slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
+            TRUE);
+        self->pdn = *pdn;
+        slsi_ims_start_pdn(self);
+    }
+}
+
+/* Registered, and the other RAT is the one to be on */
+static
+void
+slsi_ims_ho_check(
+    SlsiIms* self)
+{
+    if (self->ho != HO_NONE || self->ho_retry_id || !self->vowifi_hold ||
+        self->state != BINDER_EXT_IMS_STATE_REGISTERED ||
+        self->pdn_state != PDN_SENT || !self->registration_on ||
+        self->deregistering) {
+        return;
+    }
+    if (!self->on_wifi && self->have_call && self->tunnel_pending &&
+        (self->wifi_preferred || !slsi_ims_service_ok(self))) {
+        INFO_(self, "handover to Wi-Fi");
+        self->ho = HO_TO_WIFI;
+        slsi_ims_ho_file(self, &self->pdn);
+        slsi_ims_send(self, SLSI_REQ_AIMS_HO_TO_WIFI_READY,
+            "AIMS_HO_TO_WIFI_READY",
+            slsi_ims_msg_ho_to_wifi_ready(SLSI_HO_TO_WIFI_STARTED));
+        self->ho_id = g_timeout_add(self->ho_ms, slsi_ims_ho_timeout, self);
+    } else if (self->on_wifi && !self->wifi_preferred &&
+        slsi_ims_service_ok(self)) {
+        INFO_(self, "handover to LTE");
+        self->ho = HO_TO_LTE;
+        self->ho_id = g_timeout_add(self->ho_ms, slsi_ims_ho_timeout, self);
+    }
+}
+
+static
+gboolean
+slsi_ims_wifi_ok(
+    const SlsiIms* self)
+{
+    return self->have_tunnel && self->stack == STACK_STARTED &&
+        !self->radio_unavailable && self->sim_ready && !self->blocked &&
+        (self->registration_on || self->deregistering);
+}
+
+static
+void
+slsi_ims_wifi_stop(
+    SlsiIms* self)
+{
+    INFO_(self, "IMS over Wi-Fi ends");
+    slsi_ims_ho_end(self, FALSE);
+    slsi_ims_del_pdn(self, FALSE);
+    if (self->deregistering) {
+        self->deregistering = FALSE;
+        gutil_source_clear(&self->dereg_id);
+    }
+    slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0, TRUE);
+    self->on_wifi = FALSE;
+}
+
+/* Called first thing by slsi_ims_update_wanted() */
+static
+void
+slsi_ims_update_wifi(
+    SlsiIms* self)
+{
+    if (self->on_wifi) {
+        if (!slsi_ims_wifi_ok(self)) {
+            slsi_ims_wifi_stop(self);
+        } else if (self->pdn_state == PDN_NONE && self->registration_on &&
+            !self->deregistering) {
+            /* Deregistered, and switched on again meanwhile */
+            slsi_ims_start_pdn(self);
+        }
+    } else if (!self->have_call && self->registration_on &&
+        !self->deregistering && slsi_ims_wifi_ok(self)) {
+        /* Cellular first: there's no LTE IMS data call to keep */
+        INFO_(self, "IMS over Wi-Fi");
+        self->on_wifi = TRUE;
+        self->pdn = self->tunnel.pdn;
+        slsi_ims_start_pdn(self);
+    }
+    slsi_ims_ho_check(self);
+}
+
+/* The tunnel is still there, with something new about it */
+static
+void
+slsi_ims_wifi_tunnel_changed(
+    SlsiIms* self)
+{
+    const SlsiPdnInfo* pdn = &self->tunnel.pdn;
+
+    if (!slsi_ims_pdn_info_equal_addr(&self->pdn, pdn)) {
+        INFO_(self, "the Wi-Fi tunnel has a new address");
+        slsi_ims_del_pdn(self, FALSE);
+        self->pdn = *pdn;
+        slsi_ims_start_pdn(self);
+    } else if (!slsi_ims_pdn_info_equal_pcscf(&self->pdn, pdn)) {
+        INFO_(self, "the Wi-Fi tunnel has new P-CSCF servers");
+        self->pdn = *pdn;
+        switch (self->pdn_state) {
+        case PDN_SENT:
+            slsi_ims_send(self, SLSI_REQ_AIMS_ADD_PDN_INFO,
+                "AIMS_ADD_PDN_INFO", slsi_ims_add_pdn_bytes(self,
+                SLSI_ADD_PDN_PCSCF_CHANGED));
+            break;
+        case PDN_SENDING:
+            slsi_ims_cancel(self, &self->pdn_req);
+            slsi_ims_send_pdn(self);
+            break;
+        case PDN_NONE:
+        case PDN_NO_PCSCF:
+            break;
+        }
+    } else {
+        self->pdn = *pdn;
+    }
+}
+
+/* luneos-vowifi keeps the tunnel down while IMS is (to be) on LTE */
+static
+void
+slsi_ims_update_hold(
+    SlsiIms* self)
+{
+    const gboolean hold = self->vowifi_hold && !self->on_wifi &&
+        self->ho != HO_TO_WIFI && (self->wanted || self->have_call);
+
+    if (self->holding != hold && self->vowifi_hold) {
+        GError* error = NULL;
+
+        if (hold) {
+            char* dir = g_path_get_dirname(self->vowifi_hold);
+            char* pid = g_strdup_printf("%d\n", (int)getpid());
+
+            DBG_(self, "holding the Wi-Fi tunnel down");
+            g_mkdir_with_parents(dir, 0700);
+            if (!g_file_set_contents_full(self->vowifi_hold, pid, -1,
+                G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error)) {
+                WARN_(self, "%s", error->message);
+                g_error_free(error);
+            }
+            g_free(pid);
+            g_free(dir);
+        } else {
+            DBG_(self, "letting the Wi-Fi tunnel go");
+            if (unlink(self->vowifi_hold) && errno != ENOENT) {
+                WARN_(self, "%s: %s", self->vowifi_hold, strerror(errno));
+            }
+        }
+        self->holding = hold;
+    }
+}
+
+static
+void
+slsi_ims_vowifi_changed(
+    GFileMonitor* monitor,
+    GFile* file,
+    GFile* other,
+    GFileMonitorEvent event,
+    gpointer user_data)
+{
+    switch (event) {
+    case G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT:
+    case G_FILE_MONITOR_EVENT_DELETED:
+    case G_FILE_MONITOR_EVENT_CREATED:
+    case G_FILE_MONITOR_EVENT_MOVED_IN:
+    case G_FILE_MONITOR_EVENT_MOVED_OUT:
+    case G_FILE_MONITOR_EVENT_RENAMED:
+        slsi_ims_vowifi_reload(BINDER_EXT_IMS(user_data));
+        break;
+    default:
+        break;
+    }
 }
 
 /*==========================================================================*
@@ -1019,9 +1473,12 @@ BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY
 slsi_ims_get_registration_technology(
     BinderExtIms* ims)
 {
-    return THIS(ims)->state == BINDER_EXT_IMS_STATE_REGISTERED ?
-        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR :
-        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN;
+    SlsiIms* self = THIS(ims);
+
+    return self->state != BINDER_EXT_IMS_STATE_REGISTERED ?
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN : self->on_wifi ?
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN :
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR;
 }
 
 static
@@ -1040,6 +1497,9 @@ slsi_ims_set_registration(
     DBG_(self, "registration %s", on ? "on" : "off");
     if (self->registration_on != on) {
         self->registration_on = on;
+        if (!on) {
+            slsi_ims_ho_end(self, FALSE);
+        }
         if (on) {
             slsi_ims_unblock_now(self);
         } else if (self->pdn_state == PDN_SENT &&
@@ -1190,6 +1650,38 @@ slsi_ims_new(
             g_strdup(config->os_version);
         self->config.user_agent = self->id_strings[5] =
             g_strdup(config->user_agent);
+        if (config->vowifi_dir) {
+            GFile* env;
+
+            self->vowifi_env = g_build_filename(config->vowifi_dir,
+                VOWIFI_ENV, NULL);
+            self->vowifi_hold = g_build_filename(config->vowifi_dir,
+                VOWIFI_HOLD, NULL);
+            self->vowifi_pending = g_build_filename(config->vowifi_dir,
+                VOWIFI_PENDING, NULL);
+            self->vowifi_handover = g_build_filename(config->vowifi_dir,
+                VOWIFI_HANDOVER, NULL);
+            self->wifi_preferred = config->vowifi_wifi_preferred;
+            /* The directory may come later: GLib watches for it */
+            env = g_file_new_for_path(self->vowifi_env);
+            self->vowifi_monitor = g_file_monitor_file(env,
+                G_FILE_MONITOR_NONE, NULL, NULL);
+            if (self->vowifi_monitor) {
+                self->vowifi_monitor_id = g_signal_connect(
+                    self->vowifi_monitor, "changed",
+                    G_CALLBACK(slsi_ims_vowifi_changed), self);
+            }
+            g_object_unref(env);
+            env = g_file_new_for_path(self->vowifi_pending);
+            self->pending_monitor = g_file_monitor_file(env,
+                G_FILE_MONITOR_NONE, NULL, NULL);
+            if (self->pending_monitor) {
+                self->pending_monitor_id = g_signal_connect(
+                    self->pending_monitor, "changed",
+                    G_CALLBACK(slsi_ims_vowifi_changed), self);
+            }
+            g_object_unref(env);
+        }
     }
 
     self->ext_id[EXT_EVENT_CONNECTED] =
@@ -1204,6 +1696,14 @@ slsi_ims_new(
         slsi_radio_ext_add_indication_handler(e, slot,
             SLSI_IND_AIMS_REGISTRATION, slsi_ims_registration_ind, self);
 
+    if (self->vowifi_env) {
+        /* A hold or handover file left by an ofonod before us is no one's */
+        if (unlink(self->vowifi_hold) && errno != ENOENT) {
+            WARN_(self, "%s: %s", self->vowifi_hold, strerror(errno));
+        }
+        slsi_ims_ho_file(self, NULL);
+        slsi_ims_vowifi_reload(BINDER_EXT_IMS(self));
+    }
     if (slsi_radio_ext_is_connected(e)) {
         self->stack = STACK_RESET;
         slsi_ims_update(self);
@@ -1226,6 +1726,58 @@ slsi_ims_set_sim_ready(
         }
         slsi_ims_update(self);
     }
+}
+
+void
+slsi_ims_vowifi_reload(
+    BinderExtIms* ims)
+{
+    SlsiIms* self = THIS(ims);
+    SlsiWifiTunnel tunnel;
+    gboolean have = FALSE;
+    char* text = NULL;
+
+    if (self->vowifi_env && g_file_get_contents(self->vowifi_env, &text,
+        NULL, NULL)) {
+        have = slsi_wifi_tunnel_parse(&tunnel, text);
+        g_free(text);
+    }
+    if (!have) {
+        if (self->have_tunnel) {
+            INFO_(self, "the Wi-Fi tunnel is gone");
+            self->have_tunnel = FALSE;
+        }
+    } else {
+        const gboolean had = self->have_tunnel;
+
+        if (!had) {
+            INFO_(self, "the Wi-Fi tunnel is up, %u + %u P-CSCF",
+                tunnel.pdn.n_pcscf4, tunnel.pdn.n_pcscf6);
+        }
+        self->tunnel = tunnel;
+        self->have_tunnel = TRUE;
+        if (!had && self->ho == HO_TO_WIFI) {
+            self->on_wifi = TRUE;
+            slsi_ims_ho_done(self, &self->tunnel.pdn);
+        } else if (had && self->on_wifi) {
+            slsi_ims_wifi_tunnel_changed(self);
+        }
+    }
+    self->tunnel_pending = self->vowifi_pending &&
+        g_file_test(self->vowifi_pending, G_FILE_TEST_EXISTS);
+    slsi_ims_update_wanted(self);
+}
+
+void
+slsi_ims_set_handover_timeouts(
+    BinderExtIms* ims,
+    guint ho_ms,
+    guint ho_retry_ms)
+{
+    SlsiIms* self = THIS(ims);
+
+    self->ho_ms = ho_ms;
+    self->ho_retry_ms = ho_retry_ms;
 }
 
 void
@@ -1255,6 +1807,8 @@ slsi_ims_init(
     self->retry_min_ms = self->retry_ms = RETRY_MIN_MS;
     self->retry_max_ms = RETRY_MAX_MS;
     self->dereg_ms = DEREG_MS;
+    self->ho_ms = HO_WIFI_MS;
+    self->ho_retry_ms = HO_RETRY_MS;
 }
 
 static
@@ -1271,6 +1825,30 @@ slsi_ims_finalize(
     g_slist_free_full(self->results, (GDestroyNotify) slsi_ims_result_free);
     slsi_radio_ext_remove_all_handlers(self->ext, self->ext_id);
     slsi_radio_ext_unref(self->ext);
+    if (self->vowifi_monitor) {
+        g_signal_handler_disconnect(self->vowifi_monitor,
+            self->vowifi_monitor_id);
+        g_file_monitor_cancel(self->vowifi_monitor);
+        g_object_unref(self->vowifi_monitor);
+    }
+    if (self->pending_monitor) {
+        g_signal_handler_disconnect(self->pending_monitor,
+            self->pending_monitor_id);
+        g_file_monitor_cancel(self->pending_monitor);
+        g_object_unref(self->pending_monitor);
+    }
+    gutil_source_clear(&self->ho_id);
+    gutil_source_clear(&self->ho_retry_id);
+    if (self->ho == HO_TO_WIFI) {
+        slsi_ims_ho_file(self, NULL);
+    }
+    if (self->holding) {
+        unlink(self->vowifi_hold);
+    }
+    g_free(self->vowifi_env);
+    g_free(self->vowifi_hold);
+    g_free(self->vowifi_pending);
+    g_free(self->vowifi_handover);
     for (i = 0; i < G_N_ELEMENTS(self->id_strings); i++) {
         g_free(self->id_strings[i]);
     }

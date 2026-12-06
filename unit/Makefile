@@ -25,9 +25,10 @@ SRC = \
   slsi_ims_sms.c \
   slsi_msg.c \
   slsi_radio_ext.c \
-  slsi_sms_msg.c
+  slsi_sms_msg.c \
+  slsi_wifi.c
 
-PKGS = libofonobinderpluginext libglibutil gobject-2.0 glib-2.0
+PKGS = libofonobinderpluginext libglibutil gio-2.0 gobject-2.0 glib-2.0
 CC ?= gcc
 CFLAGS = -g -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
   -Wno-missing-field-initializers -DOFONO_API_SUBJECT_TO_CHANGE \

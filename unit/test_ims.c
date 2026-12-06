@@ -18,7 +18,13 @@
 #include "slsi_radio_ext.h"
 #include "fake_transport.h"
 
+#include "slsi_wifi.h"
+
+#include <glib/gstdio.h>
+
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* What the modem answers GET_IMS_SUPPORT_SERVICE with: VoPS on LTE, home */
 static const guint8 support_lte[] = {
@@ -315,6 +321,951 @@ test_basic(
     g_assert(binder_ext_ims_get_interface_flags(t.ims) &
         BINDER_EXT_IMS_INTERFACE_FLAG_DATA_CALL);
     test_cleanup(&t);
+}
+
+/*==========================================================================*
+ * VoWiFi
+ *==========================================================================*/
+
+typedef struct test_wifi {
+    Test t;
+    char* dir;
+    char* env;
+    char* hold;
+} TestWifi;
+
+static const char test_env[] =
+    "VOWIFI_REQID=1\n"
+    "VOWIFI_EPDG=192.0.2.1\n"
+    "VOWIFI_VIP4_1=10.45.0.7\n"
+    "VOWIFI_PCSCF4_1=10.45.1.1\n"
+    "VOWIFI_PCSCF6_1=fd00:976a::9\n"
+    "VOWIFI_BSSID=aa:bb:cc:dd:ee:0f\n"
+    "VOWIFI_MTU=1280\n"
+    "VOWIFI_IFINDEX=42\n";
+
+/* IMS_SUPPORT_SERVICE indications: VoPS on LTE, and none */
+static const guint8 ind_lte[] = { 1, 0, 0, 14, 1 };
+static const guint8 ind_none[] = { 0, 0, 0, 14, 1 };
+
+/* No VoPS on LTE: the data call isn't wanted, Wi-Fi may go */
+static const guint8 support_none[] = {
+    0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  14, 0, 0, 0,  1, 0, 0, 0
+};
+
+static
+void
+test_wifi_env(
+    TestWifi* w,
+    const char* text)
+{
+    if (text) {
+        g_assert(g_file_set_contents(w->env, text, -1, NULL));
+    } else {
+        g_unlink(w->env);
+    }
+    slsi_ims_vowifi_reload(w->t.ims);
+}
+
+/* As test_start(), with VoWiFi and the given VoPS answer */
+static
+void
+test_wifi_init_full(
+    TestWifi* w,
+    const guint8* support,
+    gsize support_len,
+    gboolean wifi_preferred)
+{
+    Test* t = &w->t;
+    SlsiImsConfig config;
+
+    memset(w, 0, sizeof(*w));
+    w->dir = g_dir_make_tmp("test_ims_XXXXXX", NULL);
+    g_assert(w->dir);
+    w->env = g_build_filename(w->dir, "ims.env", NULL);
+    w->hold = g_build_filename(w->dir, "hold", NULL);
+    memset(&config, 0, sizeof(config));
+    config.vowifi_dir = w->dir;
+    config.vowifi_wifi_preferred = wifi_preferred;
+    t->tt = test_transport_new();
+    t->ext = slsi_radio_ext_new(&t->tt->t);
+    t->ims = slsi_ims_new(t->ext, 0, &config, "test");
+    slsi_ims_set_timeouts(t->ims, 10, 40, 20);
+    slsi_ims_set_handover_timeouts(t->ims, 30, 60 * 1000);
+    test_respond(t, SLSI_REQ_AIMS_STACK_STOP_REQ, 0);
+    test_respond(t, SLSI_REQ_AIMS_XCAPM_STOP_REQ, 0);
+    slsi_ims_set_sim_ready(t->ims, TRUE);
+    test_respond(t, SLSI_REQ_AIMS_STACK_START_REQ, 0);
+    test_respond_data(t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, support,
+        support_len);
+    test_set_registration(t, TRUE);
+}
+
+static
+void
+test_wifi_init(
+    TestWifi* w,
+    const guint8* support,
+    gsize support_len)
+{
+    test_wifi_init_full(w, support, support_len, FALSE);
+}
+
+static
+void
+test_wifi_cleanup(
+    TestWifi* w)
+{
+    test_cleanup(&w->t);
+    /* Ours goes with us */
+    g_assert(!g_file_test(w->hold, G_FILE_TEST_EXISTS));
+    g_unlink(w->env);
+    g_rmdir(w->dir);
+    g_free(w->dir);
+    g_free(w->env);
+    g_free(w->hold);
+}
+
+/* The menus, then AIMS_ADD_PDN_INFO: returns its bytes */
+static
+const guint8*
+test_wifi_menus(
+    TestWifi* w,
+    gsize* len)
+{
+    Test* t = &w->t;
+
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
+    test_respond(t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,1);
+    return test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, len);
+}
+
+static
+void
+test_wifi_parse(
+    void)
+{
+    SlsiWifiTunnel tun;
+
+    g_assert(slsi_wifi_tunnel_parse(&tun, test_env));
+    g_assert_cmpuint(tun.pdn.ip_type, == ,SLSI_IP_V4);
+    g_assert_cmpuint(tun.pdn.addr4[0], == ,10);
+    g_assert_cmpuint(tun.pdn.addr4[3], == ,7);
+    g_assert_cmpuint(tun.pdn.n_pcscf4, == ,1);
+    g_assert_cmpuint(tun.pdn.n_pcscf6, == ,1);
+    g_assert_cmpuint(tun.pdn.dns4[0][0], == ,8);   /* Google's */
+    g_assert_cmpuint(tun.access.bssid[0], == ,0xaa);
+    g_assert_cmpuint(tun.access.bssid[5], == ,0x0f);
+    g_assert_cmpuint(tun.access.mtu, == ,1280);
+    g_assert_cmpint(tun.access.ifindex, == ,42);
+
+    /* The defaults, and bad values left out */
+    g_assert(slsi_wifi_tunnel_parse(&tun, "VOWIFI_VIP6_1=2001:db8::5\n"
+        "VOWIFI_DNS6_1=2001:db8::53\nVOWIFI_BSSID=aa:bb:cc:dd:ee\n"
+        "VOWIFI_MTU=99999\nVOWIFI_IFINDEX=-3\nVOWIFI_PCSCF4_1=\n"
+        "junk\n=x\n"));
+    g_assert_cmpuint(tun.pdn.ip_type, == ,SLSI_IP_V6);
+    g_assert_cmpuint(tun.pdn.n_pcscf4, == ,0);
+    g_assert_cmpuint(tun.pdn.dns6[0][0], == ,0x20);
+    g_assert_cmpuint(tun.pdn.dns4[0][0], == ,0);
+    g_assert_cmpuint(tun.access.bssid[0], == ,0x02);
+    g_assert_cmpuint(tun.access.bssid[1], == ,0);
+    g_assert_cmpuint(tun.access.mtu, == ,1280);
+    g_assert_cmpint(tun.access.ifindex, == ,-1);
+    g_assert(slsi_wifi_tunnel_parse(&tun, "VOWIFI_BSSID=aa:bb:cc:dd:ee:fg\n"
+        "VOWIFI_VIP4_1=10.0.0.1\nVOWIFI_MTU=1400x\n"));
+    g_assert_cmpuint(tun.access.bssid[0], == ,0x02);
+    g_assert_cmpuint(tun.access.mtu, == ,1280);
+
+    /* No inner address, no tunnel */
+    g_assert(!slsi_wifi_tunnel_parse(&tun, "VOWIFI_PCSCF4_1=10.45.1.1\n"));
+    g_assert(!slsi_wifi_tunnel_parse(&tun, ""));
+    g_assert(!slsi_wifi_tunnel_parse(&tun, NULL));
+}
+
+static
+void
+test_wifi_register(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    gsize len;
+
+    test_wifi_init(&w, support_none, sizeof(support_none));
+    g_assert(!test_wanted(t));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,0);
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+
+    /* The tunnel comes up */
+    test_wifi_env(&w, test_env);
+    g_assert(!test_wanted(t));
+    d = test_wifi_menus(&w, &len);
+    /* An IPv4 tunnel: its IPv4 P-CSCF alone */
+    g_assert_cmpuint(len, == ,663 + 4);
+    g_assert_cmpuint(d[1], == ,SLSI_IP_V4);
+    g_assert_cmpuint(d[2], == ,10);
+    g_assert_cmpuint(d[5], == ,7);
+    g_assert_cmpuint(d[24], == ,0);     /* regStyle */
+    g_assert_cmpuint(d[25], == ,1);     /* pdnNew */
+    g_assert_cmpuint(d[28] | (d[29] << 8), == ,0x43);
+    g_assert_cmpuint(d[31], == ,0);     /* initType */
+    g_assert_cmpuint(d[32], == ,2);     /* imsNetType: Wi-Fi */
+    g_assert_cmpuint(d[33], == ,0xaa);
+    g_assert_cmpuint(d[38], == ,0x0f);
+    /* B = 41 + 4: the MTU at B + 75, the additional fields at B + 120 */
+    g_assert_cmpuint(d[45 + 75] | (d[45 + 76] << 8), == ,1280);
+    g_assert_cmpuint(d[45 + 120] | (d[45 + 121] << 8), == ,20);
+    g_assert_cmpuint(d[45 + 122 + 12], == ,2); /* the band TLV */
+    /* AIMS_COMMON_IMS_SVC_INFO before it: not over another SIM */
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,1);
+    d = test_payload(t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO, &len);
+    g_assert_cmpuint(len, == ,3);
+    g_assert_cmpuint(d[0], == ,0);
+    g_assert_cmpuint(d[1], == ,1);
+    g_assert_cmpuint(d[2], == ,0);
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+
+    test_registration(t, 2, 3, 0);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
+    d = test_payload(t, SLSI_REQ_SET_IMS_REGISTRATION_STATE, &len);
+    g_assert_cmpuint(d[0], == ,1);
+    g_assert_cmpuint(d[4], == ,2);      /* over Wi-Fi */
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+
+    /* VoPS on LTE now: a handover to LTE starts, still on Wi-Fi */
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_lte, sizeof(ind_lte));
+    g_assert(test_wanted(t));
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+
+    /* The tunnel goes: so does the PDN, and LTE takes over */
+    test_wifi_env(&w, NULL);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    d = test_payload(t, SLSI_REQ_AIMS_DEL_PDN_INFO, &len);
+    g_assert_cmpuint(len, == ,3);
+    g_assert_cmpuint(d[0], == ,2);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_NOT_REGISTERED);
+    d = test_payload(t, SLSI_REQ_SET_IMS_REGISTRATION_STATE, &len);
+    g_assert_cmpuint(d[0], == ,0);
+    g_assert(test_wanted(t));
+    g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    test_wifi_cleanup(&w);
+}
+
+static
+void
+test_wifi_protocol2(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    gsize len;
+
+    test_wifi_init(&w, support_none, sizeof(support_none));
+    slsi_radio_ext_set_protocol(t->ext, SLSI_PROTOCOL_2);
+    test_wifi_env(&w, test_env);
+    d = test_wifi_menus(&w, &len);
+    g_assert_cmpuint(len, == ,663 + 4);
+    g_assert_cmpuint(d[45 + 120] | (d[45 + 121] << 8), == ,48);
+    /* The tunnel's ifindex, last */
+    d += 45 + 122 + 40;
+    g_assert_cmpuint(d[0], == ,6);
+    g_assert_cmpuint(d[2], == ,4);
+    g_assert_cmpuint(d[4], == ,42);
+    /* Wi-Fi calling on, then not over another SIM */
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,2);
+    d = test_payload(t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO, &len);
+    g_assert_cmpuint(d[0], == ,0);
+    d = g_bytes_get_data(((TestFrame*)g_ptr_array_index(t->tt->frames,
+        t->tt->frames->len - 3))->data, &len);
+    g_assert_cmpuint(len, == ,3);
+    g_assert_cmpuint(d[0], == ,5);
+    g_assert_cmpuint(d[2], == ,1);
+    test_wifi_cleanup(&w);
+}
+
+/* IMS on LTE holds the tunnel down, and a tunnel then is left alone */
+static
+void
+test_wifi_hold(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    char* text = NULL;
+
+    test_wifi_init(&w, support_lte, sizeof(support_lte));
+    g_assert(test_wanted(t));
+    g_assert(g_file_get_contents(w.hold, &text, NULL, NULL));
+    g_assert_cmpint(atoi(text), == ,(int)getpid());
+    g_free(text);
+
+    test_set_call(t, test_addr, test_pcscf);
+    test_wifi_env(&w, test_env);
+    test_respond(t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, NULL)[32],
+        == ,1);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,0);
+    g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+
+    /* The LTE call goes with VoPS: over to Wi-Fi */
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    binder_ext_ims_set_data_call(t->ims, NULL);
+    /* The LTE PDN's, imsNetType 1 */
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_DEL_PDN_INFO, NULL)[0],
+        == ,1);
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, NULL)[32],
+        == ,2);
+    g_assert(!test_wanted(t));
+
+    /* An LTE call the plugin still reports isn't handed to the modem */
+    test_set_call(t, test_addr2, test_pcscf2);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    binder_ext_ims_set_data_call(t->ims, NULL);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
+
+    /* Registration off: nothing is held */
+    test_set_registration(t, FALSE);
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    test_wifi_cleanup(&w);
+}
+
+static
+void
+test_wifi_changed(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    gsize len;
+
+    test_wifi_init(&w, support_none, sizeof(support_none));
+    test_wifi_env(&w, test_env);
+    test_wifi_menus(&w, &len);
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+
+    /* The same again, and only the MTU new: nothing to tell */
+    test_wifi_env(&w, test_env);
+    test_wifi_env(&w, "VOWIFI_VIP4_1=10.45.0.7\nVOWIFI_PCSCF4_1=10.45.1.1\n"
+        "VOWIFI_PCSCF6_1=fd00:976a::9\nVOWIFI_MTU=1300\n");
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,1);
+
+    /* New P-CSCF: a re-registration, initType 2 */
+    test_wifi_env(&w, "VOWIFI_VIP4_1=10.45.0.7\nVOWIFI_PCSCF4_1=10.45.1.2\n");
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,2);
+    d = test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len);
+    g_assert_cmpuint(len, == ,663 + 4);
+    g_assert_cmpuint(d[24], == ,1);
+    g_assert_cmpuint(d[31], == ,2);
+    g_assert_cmpuint(d[32], == ,2);
+    g_assert_cmpuint(d[45 + 75] | (d[45 + 76] << 8), == ,1280);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+
+    /* A new address: a new registration */
+    test_wifi_env(&w, "VOWIFI_VIP4_1=10.45.0.8\nVOWIFI_PCSCF4_1=10.45.1.2\n");
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_DEL_PDN_INFO, NULL)[0],
+        == ,2);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,3);
+    d = test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len);
+    g_assert_cmpuint(d[5], == ,8);
+    g_assert_cmpuint(d[31], == ,0);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
+
+    /* New P-CSCF while that one is under way: the new one goes */
+    test_wifi_env(&w, "VOWIFI_VIP4_1=10.45.0.8\nVOWIFI_PCSCF4_1=10.45.1.3\n");
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,4);
+    d = test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len);
+    g_assert_cmpuint(d[40 + 3], == ,3);
+    g_assert_cmpuint(d[31], == ,0);
+    test_wifi_cleanup(&w);
+}
+
+static
+void
+test_wifi_deregister(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    gsize len;
+
+    test_wifi_init(&w, support_none, sizeof(support_none));
+    test_wifi_env(&w, test_env);
+    test_wifi_menus(&w, &len);
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+
+    test_set_registration(t, FALSE);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEREGISTRATION), == ,1);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+    test_registration(t, 1, 0, 0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_DEL_PDN_INFO, NULL)[0],
+        == ,2);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_NOT_REGISTERED);
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN);
+
+    /* On again: over Wi-Fi again, the menus aren't sent twice */
+    test_set_registration(t, TRUE);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,2);
+
+    /* Off and on before the modem has deregistered */
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+    test_set_registration(t, FALSE);
+    test_set_registration(t, TRUE);
+    test_registration(t, 1, 0, 0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,2);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,3);
+
+    /* The tunnel goes while deregistering: done with it at once */
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+    test_set_registration(t, FALSE);
+    test_wifi_env(&w, NULL);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,3);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_NOT_REGISTERED);
+    test_wifi_cleanup(&w);
+}
+
+static
+gboolean
+test_wifi_unblocked(
+    Test* t)
+{
+    return test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO) > 0;
+}
+
+/* Without a P-CSCF it waits, and tries again later */
+static
+void
+test_wifi_no_pcscf(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+
+    test_wifi_init(&w, support_none, sizeof(support_none));
+    test_wifi_env(&w, "VOWIFI_VIP4_1=10.45.0.7\n");
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_NOT_REGISTERED);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,0);
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_UNKNOWN);
+    /* Given one meanwhile: it goes when the back-off ends */
+    g_assert(g_file_set_contents(w.env, test_env, -1, NULL));
+    slsi_ims_vowifi_reload(t->ims);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,0);
+    while (!test_wifi_unblocked(t)) {
+        if (test_count(t, SLSI_REQ_AIMS_HIDDEN_MENU) &&
+            !test_transport_find(t->tt, SLSI_REQ_AIMS_HIDDEN_MENU)->answered) {
+            test_respond(t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+            continue;
+        }
+        g_main_context_iteration(NULL, TRUE);
+    }
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, NULL)[32],
+        == ,2);
+    test_wifi_cleanup(&w);
+}
+
+/* A hold file left by an ofonod before this one goes */
+static
+void
+test_wifi_stale_hold(
+    void)
+{
+    TestWifi w;
+    char* dir = g_dir_make_tmp("test_ims_XXXXXX", NULL);
+    char* hold = g_build_filename(dir, "hold", NULL);
+    char* ho = g_build_filename(dir, "handover", NULL);
+    SlsiImsConfig config;
+    Test* t = &w.t;
+
+    g_assert(g_file_set_contents(hold, "1\n", -1, NULL));
+    g_assert(g_file_set_contents(ho, "VOWIFI_HO_VIP4=10.0.0.1\n", -1, NULL));
+    memset(&w, 0, sizeof(w));
+    memset(&config, 0, sizeof(config));
+    config.vowifi_dir = dir;
+    t->tt = test_transport_new();
+    t->ext = slsi_radio_ext_new(&t->tt->t);
+    t->ims = slsi_ims_new(t->ext, 0, &config, "test");
+    g_assert(!g_file_test(hold, G_FILE_TEST_EXISTS));
+    g_assert(!g_file_test(ho, G_FILE_TEST_EXISTS));
+    test_cleanup(t);
+    g_rmdir(dir);
+    g_free(ho);
+    g_free(hold);
+    g_free(dir);
+}
+
+/*==========================================================================*
+ * Handovers
+ *==========================================================================*/
+
+/* The tunnel with LTE's address (test_addr) */
+static const char test_env_lte_addr[] =
+    "VOWIFI_VIP4_1=10.20.30.40\n"
+    "VOWIFI_PCSCF4_1=10.45.1.1\n"
+    "VOWIFI_BSSID=aa:bb:cc:dd:ee:0f\n";
+
+/* Registered over LTE on test_addr, luneos-vowifi waiting for our hold */
+static
+void
+test_ho_lte_registered(
+    TestWifi* w,
+    gboolean wifi_preferred)
+{
+    Test* t = &w->t;
+    char* pending;
+
+    test_wifi_init_full(w, support_lte, sizeof(support_lte),
+        wifi_preferred);
+    test_set_call(t, test_addr, test_pcscf);
+    test_respond(t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    g_assert(g_file_test(w->hold, G_FILE_TEST_EXISTS));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,0);
+    pending = g_build_filename(w->dir, "pending", NULL);
+    g_assert(g_file_set_contents(pending, "", 0, NULL));
+    slsi_ims_vowifi_reload(t->ims);
+    g_free(pending);
+}
+
+static
+void
+test_ho_pending_gone(
+    TestWifi* w)
+{
+    char* pending = g_build_filename(w->dir, "pending", NULL);
+
+    g_unlink(pending);
+    g_free(pending);
+}
+
+static
+char*
+test_ho_file(
+    TestWifi* w)
+{
+    char* path = g_build_filename(w->dir, "handover", NULL);
+    char* text = NULL;
+
+    if (!g_file_get_contents(path, &text, NULL, NULL)) {
+        text = NULL;
+    }
+    g_free(path);
+    return text;
+}
+
+static
+gboolean
+test_ho_exists(
+    TestWifi* w)
+{
+    char* text = test_ho_file(w);
+    const gboolean exists = (text != NULL);
+
+    g_free(text);
+    return exists;
+}
+
+static
+gboolean
+test_ho_ended(
+    Test* t)
+{
+    return test_wanted(t) == FALSE;
+}
+
+static
+void
+test_ho_to_wifi(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    char* text;
+    gsize len;
+
+    test_ho_lte_registered(&w, TRUE);
+    /* AIMS_HO_TO_WIFI_READY, our address for the ePDG, no hold */
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,1);
+    d = test_payload(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY, &len);
+    g_assert_cmpuint(len, == ,2);
+    g_assert_cmpuint(d[0], == ,2);
+    g_assert_cmpuint(d[1], == ,0);
+    text = test_ho_file(&w);
+    g_assert_cmpstr(text, == ,"VOWIFI_HO_VIP4=10.20.30.40\n");
+    g_free(text);
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    /* LTE carries on meanwhile */
+    g_assert(test_wanted(t));
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    test_ho_pending_gone(&w);
+
+    /* The tunnel, with the same address: the same PDN, on Wi-Fi */
+    test_wifi_env(&w, test_env_lte_addr);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    d = test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len);
+    g_assert_cmpuint(d[24], == ,1);     /* regStyle */
+    g_assert_cmpuint(d[25], == ,0);     /* pdnNew */
+    g_assert_cmpuint(d[31], == ,1);     /* initType: handover */
+    g_assert_cmpuint(d[32], == ,2);
+    g_assert_cmpuint(d[33], == ,0xaa);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,1);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,2);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    g_assert(!test_ho_exists(&w));
+    /* LTE's call goes, quietly */
+    g_assert(!test_wanted(t));
+    binder_ext_ims_set_data_call(t->ims, NULL);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+
+    /* The modem registered on Wi-Fi: it hears so */
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_SET_IMS_REGISTRATION_STATE),
+        == ,1);
+    test_registration(t, 2, 3, 0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_SET_IMS_REGISTRATION_STATE),
+        == ,2);
+    d = test_payload(t, SLSI_REQ_SET_IMS_REGISTRATION_STATE, &len);
+    g_assert_cmpuint(d[0], == ,1);
+    g_assert_cmpuint(d[4], == ,2);
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
+    /* Wi-Fi preferred: no handover back with VoPS on LTE */
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_lte, sizeof(ind_lte));
+    g_assert(!test_wanted(t));
+    test_wifi_cleanup(&w);
+}
+
+static
+void
+test_ho_to_wifi_new_address(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    gsize len;
+
+    test_ho_lte_registered(&w, TRUE);
+    test_wifi_env(&w, test_env);
+    /* AIMS_DEL_PDN_INFO, already Wi-Fi's, then a new registration */
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_DEL_PDN_INFO, NULL)[0],
+        == ,2);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    d = test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len);
+    g_assert_cmpuint(d[24], == ,0);
+    g_assert_cmpuint(d[25], == ,1);
+    g_assert_cmpuint(d[31], == ,0);
+    g_assert_cmpuint(d[32], == ,2);
+    g_assert_cmpuint(d[5], == ,7);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
+    g_assert(!test_wanted(t));
+    g_assert(!test_ho_exists(&w));
+    test_wifi_cleanup(&w);
+}
+
+static
+void
+test_ho_to_wifi_failed(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    gsize len;
+
+    test_ho_lte_registered(&w, TRUE);
+    test_ho_pending_gone(&w);
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    /* No tunnel in time: AIMS_HO_TO_WIFI_READY failed, and held again */
+    while (test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY) < 2) {
+        g_main_context_iteration(NULL, TRUE);
+    }
+    d = test_payload(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY, &len);
+    g_assert_cmpuint(d[1], == ,255);
+    g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    g_assert(!test_ho_exists(&w));
+    g_assert(test_wanted(t));
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    /* Not again soon, pending or not */
+    {
+        char* pending = g_build_filename(w.dir, "pending", NULL);
+
+        g_assert(g_file_set_contents(pending, "", 0, NULL));
+        slsi_ims_vowifi_reload(t->ims);
+        g_free(pending);
+    }
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,2);
+    /* A tunnel coming up late is left alone: IMS is on LTE */
+    test_wifi_env(&w, test_env_lte_addr);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,1);
+    test_wifi_cleanup(&w);
+}
+
+/* Registration off during the handover: there's nothing to hand over */
+static
+void
+test_ho_to_wifi_off(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+
+    test_ho_lte_registered(&w, TRUE);
+    g_assert(test_ho_exists(&w));
+    test_set_registration(t, FALSE);
+    g_assert(!test_ho_exists(&w));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEREGISTRATION), == ,1);
+    /* A tunnel coming up meanwhile isn't a handover */
+    test_wifi_env(&w, test_env_lte_addr);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,1);
+    test_wifi_cleanup(&w);
+}
+
+/* Cellular first: VoPS gone on LTE is a handover to Wi-Fi */
+static
+void
+test_ho_to_wifi_no_vops(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+
+    test_ho_lte_registered(&w, FALSE);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,0);
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,1);
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    /* The network ends the LTE call before the tunnel is up: still ours */
+    binder_ext_ims_set_data_call(t->ims, NULL);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    g_assert(test_ho_exists(&w));
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    test_wifi_env(&w, test_env_lte_addr);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, NULL)[31],
+        == ,1);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+    g_assert(!test_ho_exists(&w));
+    test_wifi_cleanup(&w);
+}
+
+static
+gboolean
+test_ho_failed_sent(
+    Test* t)
+{
+    return test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY) > 1;
+}
+
+/* The LTE call ended and no tunnel came: the PDN is gone */
+static
+void
+test_ho_to_wifi_lost_both(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    gsize len;
+
+    test_ho_lte_registered(&w, TRUE);
+    test_ho_pending_gone(&w);
+    binder_ext_ims_set_data_call(t->ims, NULL);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+    test_run_until(test_ho_failed_sent, t);
+    d = test_payload(t, SLSI_REQ_AIMS_DEL_PDN_INFO, &len);
+    g_assert_cmpuint(len, == ,3);
+    g_assert_cmpuint(d[0], == ,1);
+    g_assert_cmpuint(d[2], == ,1);      /* by the network */
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_NOT_REGISTERED);
+    g_assert(!test_ho_exists(&w));
+    test_wifi_cleanup(&w);
+}
+
+/* Registered over Wi-Fi on test_env's 10.45.0.7, no VoPS on LTE */
+static
+void
+test_ho_wifi_registered(
+    TestWifi* w)
+{
+    Test* t = &w->t;
+    gsize len;
+
+    test_wifi_init(w, support_none, sizeof(support_none));
+    test_wifi_env(w, test_env);
+    test_wifi_menus(w, &len);
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
+    g_assert(!test_wanted(t));
+    /* VoPS on LTE: cellular first, a handover */
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_lte, sizeof(ind_lte));
+    g_assert(test_wanted(t));
+    g_assert(!g_file_test(w->hold, G_FILE_TEST_EXISTS));
+}
+
+static
+void
+test_ho_to_lte(
+    void)
+{
+    static const char* addr[] = { "10.45.0.7/32", NULL };
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    gsize len;
+
+    test_ho_wifi_registered(&w);
+    test_set_call(t, addr, test_pcscf);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    d = test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len);
+    g_assert_cmpuint(len, == ,663 + 4);
+    g_assert_cmpuint(d[24], == ,1);
+    g_assert_cmpuint(d[25], == ,0);
+    g_assert_cmpuint(d[31], == ,1);
+    g_assert_cmpuint(d[32], == ,1);
+    g_assert_cmpuint(d[33], == ,0);     /* no BSSID on LTE */
+    /* None of Wi-Fi's messages, no DEL_PDN */
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,1);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,0);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    /* The tunnel may go now */
+    g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    test_wifi_env(&w, NULL);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+    g_assert(test_wanted(t));
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+    d = test_payload(t, SLSI_REQ_SET_IMS_REGISTRATION_STATE, &len);
+    g_assert_cmpuint(d[0], == ,1);
+    g_assert_cmpuint(d[4], == ,1);
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR);
+    test_wifi_cleanup(&w);
+}
+
+static
+void
+test_ho_to_lte_new_address(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    gsize len;
+
+    test_ho_wifi_registered(&w);
+    test_set_call(t, test_addr, test_pcscf);
+    /* Already LTE's: imsNetType 1 */
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_DEL_PDN_INFO, NULL)[0],
+        == ,1);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    d = test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len);
+    g_assert_cmpuint(d[31], == ,0);
+    g_assert_cmpuint(d[32], == ,1);
+    g_assert_cmpuint(d[2], == ,10);
+    g_assert_cmpuint(d[3], == ,20);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
+    g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    test_wifi_cleanup(&w);
+}
+
+static
+void
+test_ho_to_lte_failed(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+
+    test_ho_wifi_registered(&w);
+    test_run_until(test_ho_ended, t);
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
+    /* Not again soon */
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_lte, sizeof(ind_lte));
+    g_assert(!test_wanted(t));
+    test_wifi_cleanup(&w);
+}
+
+/* The tunnel goes during the handover: LTE registers afresh */
+static
+void
+test_ho_to_lte_wifi_lost(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+
+    test_ho_wifi_registered(&w);
+    test_wifi_env(&w, NULL);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_NOT_REGISTERED);
+    g_assert(test_wanted(t));
+    test_set_call(t, test_addr, test_pcscf);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, NULL)[31],
+        == ,0);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, NULL)[32],
+        == ,1);
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+
+    /* The handover ended with the tunnel: no timeout of it holds the next */
+    {
+        const gint64 end = g_get_monotonic_time() + 100 * 1000;
+        char* pending = g_build_filename(w.dir, "pending", NULL);
+
+        while (g_get_monotonic_time() < end) {
+            g_main_context_iteration(NULL, FALSE);
+        }
+        g_assert(g_file_set_contents(pending, "", 0, NULL));
+        slsi_ims_vowifi_reload(t->ims);
+        g_free(pending);
+    }
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,1);
+    test_wifi_cleanup(&w);
 }
 
 static
@@ -1013,6 +1964,27 @@ main(
 {
     g_test_init(&argc, &argv, NULL);
     g_test_add_func(TEST_("basic"), test_basic);
+    g_test_add_func(TEST_("wifi_parse"), test_wifi_parse);
+    g_test_add_func(TEST_("wifi_register"), test_wifi_register);
+    g_test_add_func(TEST_("wifi_protocol2"), test_wifi_protocol2);
+    g_test_add_func(TEST_("wifi_hold"), test_wifi_hold);
+    g_test_add_func(TEST_("wifi_changed"), test_wifi_changed);
+    g_test_add_func(TEST_("wifi_deregister"), test_wifi_deregister);
+    g_test_add_func(TEST_("wifi_no_pcscf"), test_wifi_no_pcscf);
+    g_test_add_func(TEST_("wifi_stale_hold"), test_wifi_stale_hold);
+    g_test_add_func(TEST_("ho_to_wifi"), test_ho_to_wifi);
+    g_test_add_func(TEST_("ho_to_wifi_new_address"),
+        test_ho_to_wifi_new_address);
+    g_test_add_func(TEST_("ho_to_wifi_failed"), test_ho_to_wifi_failed);
+    g_test_add_func(TEST_("ho_to_wifi_no_vops"), test_ho_to_wifi_no_vops);
+    g_test_add_func(TEST_("ho_to_wifi_off"), test_ho_to_wifi_off);
+    g_test_add_func(TEST_("ho_to_wifi_lost_both"),
+        test_ho_to_wifi_lost_both);
+    g_test_add_func(TEST_("ho_to_lte"), test_ho_to_lte);
+    g_test_add_func(TEST_("ho_to_lte_new_address"),
+        test_ho_to_lte_new_address);
+    g_test_add_func(TEST_("ho_to_lte_failed"), test_ho_to_lte_failed);
+    g_test_add_func(TEST_("ho_to_lte_wifi_lost"), test_ho_to_lte_wifi_lost);
     g_test_add_func(TEST_("not_ready"), test_not_ready);
     g_test_add_func(TEST_("no_pcscf"), test_no_pcscf);
     g_test_add_func(TEST_("pcscf_later"), test_pcscf_later);

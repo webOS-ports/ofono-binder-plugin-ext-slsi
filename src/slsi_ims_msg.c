@@ -47,7 +47,13 @@ enum slsi_menu_tag {
 #define ADD_PDN_HD_INTERNET 17
 #define ADD_PDN_ADDITIONAL_SIZE 500
 #define ADD_PDN_ADDITIONAL_LTE 12
+#define ADD_PDN_ADDITIONAL_WIFI 20
+#define ADD_PDN_ADDITIONAL_WIFI_2 48
 #define ADD_PDN_TLV_SIP_DELEGATE 1
+#define ADD_PDN_TLV_BAND 2
+#define ADD_PDN_TLV_CELL_ID 4
+#define ADD_PDN_TLV_TAC 5
+#define ADD_PDN_TLV_IFINDEX 6
 
 static
 GBytes*
@@ -225,11 +231,14 @@ slsi_ims_msg_oma_dm(
     return slsi_menu_finish(&w);
 }
 
+static
 GBytes*
-slsi_ims_msg_add_pdn_info(
+slsi_ims_msg_add_pdn(
     const SlsiPdnInfo* pdn,
     SLSI_ADD_PDN_KIND kind,
-    guint offering)
+    guint offering,
+    const SlsiWifiAccess* wifi, /* NULL on cellular */
+    SLSI_PROTOCOL protocol)
 {
     const gboolean initial = (kind == SLSI_ADD_PDN_INITIAL);
     const gboolean v4 = (pdn->ip_type & SLSI_IP_V4) != 0;
@@ -261,9 +270,14 @@ slsi_ims_msg_add_pdn_info(
     slsi_writer_u8(&w, 0);                      /* RCS auto-config */
     slsi_writer_u16(&w, offering);
     slsi_writer_u8(&w, 0);                      /* regType: IMS */
-    slsi_writer_u8(&w, initial ? 0 : 2);        /* initType */
-    slsi_writer_u8(&w, SLSI_IMS_NET_CELLULAR);
-    slsi_writer_zeros(&w, 6);                   /* Wi-Fi BSSID */
+    /* initType */
+    slsi_writer_u8(&w, initial ? 0 : (kind == SLSI_ADD_PDN_HANDOVER) ? 1 : 2);
+    slsi_writer_u8(&w, wifi ? SLSI_IMS_NET_WIFI : SLSI_IMS_NET_CELLULAR);
+    if (wifi) {
+        slsi_writer_bytes(&w, wifi->bssid, 6);
+    } else {
+        slsi_writer_zeros(&w, 6);               /* Wi-Fi BSSID */
+    }
     slsi_writer_u8(&w, n4);
     for (i = 0; i < n4; i++) {
         slsi_writer_bytes(&w, pdn->pcscf4[i], 4);
@@ -285,9 +299,16 @@ slsi_ims_msg_add_pdn_info(
             slsi_writer_zeros(&w, 16);
         }
     }
-    slsi_writer_zeros(&w, 23);                  /* Wi-Fi access network */
+    /*
+     * The last cellular access: RAT, its time, the time now, TAC, cell.
+     * All zeros, as Shannon's service sends before any registration on
+     * cellular; on Wi-Fi it feeds the network info headers.
+     */
+    slsi_writer_zeros(&w, 23);
     slsi_writer_u32(&w, 0);                     /* E1 timer: emergency */
-    slsi_writer_zeros(&w, 10);                  /* Wi-Fi: PLMN, MTU */
+    slsi_writer_zeros(&w, 6);                   /* last PLMN, per digit */
+    slsi_writer_zeros(&w, 2);                   /* its country */
+    slsi_writer_u16(&w, wifi ? wifi->mtu : 0);  /* the tunnel's MTU */
     slsi_writer_u32(&w, 0);                     /* RCS capabilities */
     slsi_writer_u16(&w, 0);                     /* vendor capabilities */
     slsi_writer_u32(&w, 0);                     /* extended RCS */
@@ -298,23 +319,78 @@ slsi_ims_msg_add_pdn_info(
      * SIP delegate capability TLV) and always sends its whole 500-byte
      * buffer. So does this; whether the modem needs the tail is unknown.
      */
-    slsi_writer_u16(&w, ADD_PDN_ADDITIONAL_LTE);
-    slsi_writer_u16(&w, ADD_PDN_TLV_SIP_DELEGATE);
-    slsi_writer_u16(&w, 8);
-    slsi_writer_zeros(&w, 8);
-    slsi_writer_zeros(&w, ADD_PDN_ADDITIONAL_SIZE - ADD_PDN_ADDITIONAL_LTE);
+    if (!wifi) {
+        slsi_writer_u16(&w, ADD_PDN_ADDITIONAL_LTE);
+        slsi_writer_u16(&w, ADD_PDN_TLV_SIP_DELEGATE);
+        slsi_writer_u16(&w, 8);
+        slsi_writer_zeros(&w, 8);
+        slsi_writer_zeros(&w, ADD_PDN_ADDITIONAL_SIZE -
+            ADD_PDN_ADDITIONAL_LTE);
+    } else {
+        /* Protocol 2 adds the cell id, the TAC and the tunnel's ifindex */
+        const guint n = (protocol >= SLSI_PROTOCOL_2) ?
+            ADD_PDN_ADDITIONAL_WIFI_2 : ADD_PDN_ADDITIONAL_WIFI;
+
+        slsi_writer_u16(&w, n);
+        slsi_writer_u16(&w, ADD_PDN_TLV_SIP_DELEGATE);
+        slsi_writer_u16(&w, 8);
+        slsi_writer_zeros(&w, 8);
+        slsi_writer_u16(&w, ADD_PDN_TLV_BAND);
+        slsi_writer_u16(&w, 4);
+        slsi_writer_u32(&w, 0);
+        if (n == ADD_PDN_ADDITIONAL_WIFI_2) {
+            slsi_writer_u16(&w, ADD_PDN_TLV_CELL_ID);
+            slsi_writer_u16(&w, 8);
+            slsi_writer_zeros(&w, 8);
+            slsi_writer_u16(&w, ADD_PDN_TLV_TAC);
+            slsi_writer_u16(&w, 4);
+            slsi_writer_u32(&w, 0);
+            slsi_writer_u16(&w, ADD_PDN_TLV_IFINDEX);
+            slsi_writer_u16(&w, 4);
+            slsi_writer_u32(&w, (guint32)wifi->ifindex);
+        }
+        slsi_writer_zeros(&w, ADD_PDN_ADDITIONAL_SIZE - n);
+    }
     return slsi_ims_msg_take(&w);
+}
+
+GBytes*
+slsi_ims_msg_add_pdn_info(
+    const SlsiPdnInfo* pdn,
+    SLSI_ADD_PDN_KIND kind,
+    guint offering)
+{
+    return slsi_ims_msg_add_pdn(pdn, kind, offering, NULL, SLSI_PROTOCOL_1);
+}
+
+GBytes*
+slsi_ims_msg_add_pdn_info_wifi(
+    const SlsiPdnInfo* pdn,
+    SLSI_ADD_PDN_KIND kind,
+    guint offering,
+    const SlsiWifiAccess* wifi,
+    SLSI_PROTOCOL protocol)
+{
+    return slsi_ims_msg_add_pdn(pdn, kind, offering, wifi, protocol);
 }
 
 GBytes*
 slsi_ims_msg_del_pdn_info(
     gboolean by_network)
 {
+    return slsi_ims_msg_del_pdn_info_net(SLSI_IMS_NET_CELLULAR, by_network);
+}
+
+GBytes*
+slsi_ims_msg_del_pdn_info_net(
+    guint ims_net_type,
+    gboolean by_network)
+{
     SlsiWriter w;
 
     /* RilReqDelPdnInfo: imsNetType, pdnType, reasonType */
     slsi_writer_init(&w);
-    slsi_writer_u8(&w, SLSI_IMS_NET_CELLULAR);
+    slsi_writer_u8(&w, ims_net_type);
     slsi_writer_u8(&w, SLSI_PDN_TYPE_IMS);
     slsi_writer_u8(&w, by_network ? 1 : 0);
     return slsi_ims_msg_take(&w);
@@ -338,12 +414,49 @@ GBytes*
 slsi_ims_msg_registration_state(
     gboolean registered)
 {
+    return slsi_ims_msg_registration_state_net(registered,
+        SLSI_IMS_NET_CELLULAR);
+}
+
+GBytes*
+slsi_ims_msg_registration_state_net(
+    gboolean registered,
+    guint ims_net_type)
+{
     SlsiWriter w;
 
-    /* RilReqSetImsRegistrationState: state, rat (1 cellular) */
+    /* RilReqSetImsRegistrationState: state, rat (1 cellular, 2 Wi-Fi) */
     slsi_writer_init(&w);
     slsi_writer_u32(&w, registered ? 1 : 0);
-    slsi_writer_u32(&w, registered ? SLSI_IMS_NET_CELLULAR : 0);
+    slsi_writer_u32(&w, registered ? ims_net_type : 0);
+    return slsi_ims_msg_take(&w);
+}
+
+GBytes*
+slsi_ims_msg_ho_to_wifi_ready(
+    guint status)
+{
+    SlsiWriter w;
+
+    /* RilReqHoToWifiReadyReq: apnType, status */
+    slsi_writer_init(&w);
+    slsi_writer_u8(&w, SLSI_PDN_TYPE_IMS);
+    slsi_writer_u8(&w, status);
+    return slsi_ims_msg_take(&w);
+}
+
+GBytes*
+slsi_ims_msg_common_svc_info(
+    guint type,
+    guint value)
+{
+    SlsiWriter w;
+
+    /* RilReqCommonImsService: dataType, dataLen, data (one byte) */
+    slsi_writer_init(&w);
+    slsi_writer_u8(&w, type);
+    slsi_writer_u8(&w, 1);
+    slsi_writer_u8(&w, value);
     return slsi_ims_msg_take(&w);
 }
 

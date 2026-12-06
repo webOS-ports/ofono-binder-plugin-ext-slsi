@@ -27,6 +27,9 @@
 
 #include <gutil_log.h>
 
+/* luneos-vowifi's; vowifi=off in the plugin's parameters leaves it alone */
+#define SLSI_SLOT_VOWIFI_DIR "/run/luneos-vowifi"
+
 #include <string.h>
 
 typedef BinderExtSlotClass SlsiSlotClass;
@@ -135,6 +138,7 @@ slsi_slot_new(
     const char* proto = slsi_slot_param(params, "protocol");
     char* prefix = g_strdup_printf("slsi%d", radio->slot_index);
     char* ua = NULL;
+    const char* vowifi;
     SlsiImsConfig config;
 
     memset(&config, 0, sizeof(config));
@@ -158,6 +162,12 @@ slsi_slot_new(
     config.product = slsi_slot_param(params, "product");
     config.os_version = slsi_slot_param(params, "os");
     config.user_agent = slsi_slot_param(params, "userAgent");
+    vowifi = slsi_slot_param(params, "vowifi");
+    if (!vowifi || g_ascii_strcasecmp(vowifi, "off")) {
+        config.vowifi_dir = SLSI_SLOT_VOWIFI_DIR;
+        config.vowifi_wifi_preferred = vowifi &&
+            !g_ascii_strcasecmp(vowifi, "preferred");
+    }
     if (!config.product) {
         config.product = "LuneOS";
     }

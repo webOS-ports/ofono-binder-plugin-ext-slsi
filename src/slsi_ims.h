@@ -36,6 +36,14 @@ BinderExtIms* slsi_ims_new(SlsiRadioExt* ext, int slot,
 /* Whether the SIM is there and its applications are ready */
 void slsi_ims_set_sim_ready(BinderExtIms* ims, gboolean ready);
 
+/* Reads the VoWiFi tunnel's ims.env again (the file monitor does it) */
+void slsi_ims_vowifi_reload(BinderExtIms* ims);
+
+/* How long a handover may take, and the wait after a failed one. For
+ * tests. */
+void slsi_ims_set_handover_timeouts(BinderExtIms* ims, guint ho_ms,
+    guint ho_retry_ms);
+
 /* Back-off limits (default 30 s doubling up to 30 min), and the time
  * allowed for a deregistration. For tests. */
 void slsi_ims_set_timeouts(BinderExtIms* ims, guint retry_min_ms,

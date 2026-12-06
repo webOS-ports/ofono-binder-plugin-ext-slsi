@@ -16,7 +16,7 @@ OFONO_EXT_PKG ?=
 # on all platforms.
 #
 
-LDPKGS = $(OFONO_EXT_PKG) libofonobinderpluginext libgbinder-radio libgbinder libglibutil gobject-2.0 glib-2.0 \
+LDPKGS = $(OFONO_EXT_PKG) libofonobinderpluginext libgbinder-radio libgbinder libglibutil gio-2.0 gobject-2.0 glib-2.0 \
   libandroid-properties
 PKGS = $(OFONO_PKG) $(LDPKGS)
 
@@ -54,7 +54,8 @@ SRC = \
   slsi_slot.c \
   slsi_sms_msg.c \
   slsi_transport_aidl.c \
-  slsi_transport_hidl.c
+  slsi_transport_hidl.c \
+  slsi_wifi.c
 
 #
 # Directories

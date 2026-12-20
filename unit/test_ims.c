@@ -1094,6 +1094,59 @@ test_ho_to_wifi_no_vops(
     test_wifi_cleanup(&w);
 }
 
+/*
+ * LTE goes (a fall back to 3G): the handover starts, the network takes
+ * LTE's PDN and the modem ends the registration, all before the tunnel is
+ * up. There's nothing to hand over: IMS registers afresh over Wi-Fi when
+ * the tunnel comes, without a back-off. The order seen on a Pixel 9a.
+ */
+static
+void
+test_ho_to_wifi_reg_ended(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    const guint8* d;
+    gsize len;
+
+    test_ho_lte_registered(&w, FALSE);
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,1);
+    binder_ext_ims_set_data_call(t->ims, NULL);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+
+    /* The modem: LTE's registration is over */
+    test_registration(t, 1, 3, 0);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_NOT_REGISTERED);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,2);
+    d = test_payload(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY, &len);
+    g_assert_cmpuint(d[1], == ,255);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    d = test_payload(t, SLSI_REQ_AIMS_DEL_PDN_INFO, &len);
+    g_assert_cmpuint(d[2], == ,1);      /* by the network */
+    g_assert(!test_ho_exists(&w));
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    /* The second report, about no PDN of ours now, changes nothing */
+    test_registration(t, 1, 0, 0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+
+    /* The tunnel: a new registration over Wi-Fi, right away */
+    test_wifi_env(&w, test_env);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    d = test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len);
+    g_assert_cmpuint(d[31], == ,0);     /* initType: initial */
+    g_assert_cmpuint(d[32], == ,2);     /* over Wi-Fi */
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
+    test_wifi_cleanup(&w);
+}
+
 static
 gboolean
 test_ho_failed_sent(
@@ -2074,6 +2127,7 @@ main(
         test_ho_to_wifi_new_address);
     g_test_add_func(TEST_("ho_to_wifi_failed"), test_ho_to_wifi_failed);
     g_test_add_func(TEST_("ho_to_wifi_no_vops"), test_ho_to_wifi_no_vops);
+    g_test_add_func(TEST_("ho_to_wifi_reg_ended"), test_ho_to_wifi_reg_ended);
     g_test_add_func(TEST_("ho_to_wifi_off"), test_ho_to_wifi_off);
     g_test_add_func(TEST_("ho_to_wifi_lost_both"),
         test_ho_to_wifi_lost_both);

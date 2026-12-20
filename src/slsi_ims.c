@@ -1368,6 +1368,25 @@ slsi_ims_registration_ind(
     } else if (reg.state == SLSI_REG_VOLTE_NOT_REGISTERED) {
         if (self->deregistering) {
             slsi_ims_dereg_done(self);
+        } else if (self->ho == HO_TO_WIFI && !self->have_call &&
+            reg.status == SLSI_REG_STATUS_SUCCESS) {
+            /*
+             * The registration the handover was to carry over to Wi-Fi
+             * ended with LTE's PDN, which the network took (a fall back
+             * to 3G), before the tunnel came. Handing it over now fails
+             * (status 5) and so would back off: register afresh over
+             * Wi-Fi as soon as the tunnel is there. Seen on a Pixel 9a,
+             * where this took 35 to 150 s instead of seconds.
+             */
+            INFO_(self, "the registration ended during the handover");
+            slsi_ims_send(self, SLSI_REQ_AIMS_HO_TO_WIFI_READY,
+                "AIMS_HO_TO_WIFI_READY (failed)",
+                slsi_ims_msg_ho_to_wifi_ready(SLSI_HO_TO_WIFI_FAILED));
+            slsi_ims_ho_end(self, FALSE);
+            slsi_ims_del_pdn(self, TRUE);
+            slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
+                TRUE);
+            slsi_ims_update_wanted(self);
         } else if (self->pdn_state == PDN_NONE ||
             self->pdn_state == PDN_NO_PCSCF) {
             /* Not about anything we asked for */

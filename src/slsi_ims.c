@@ -1329,6 +1329,16 @@ slsi_ims_registration_ind(
             /* Not about anything we asked for */
             slsi_ims_set_state(self, BINDER_EXT_IMS_STATE_NOT_REGISTERED, 0,
                 TRUE);
+        } else if (self->pdn_state == PDN_SENDING) {
+            /*
+             * The modem hasn't taken our AIMS_ADD_PDN_INFO yet, so this
+             * is about the PDN before it: AIMS_DEL_PDN_INFO, sent when a
+             * handover brings a new address, ends that registration and
+             * the modem says so (status 0) before it answers the new
+             * AIMS_ADD_PDN_INFO. Seen on the Pixel 9a, Wi-Fi to LTE.
+             * Taking it for a failure dropped the new PDN and waited 30 s.
+             */
+            DBG_(self, "not about the PDN under way");
         } else {
             switch (reg.status) {
             case SLSI_REG_STATUS_FAIL_RETRY:

@@ -1205,6 +1205,20 @@ test_ho_to_lte_new_address(
     g_assert_cmpuint(d[3], == ,20);
     g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
     g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+
+    /*
+     * The old registration ends (status 0) before the modem answers
+     * the new AIMS_ADD_PDN_INFO: that's not this PDN failing
+     */
+    test_registration(t, 1, 3, 0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,1);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERING);
+    g_assert(test_wanted(t));
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_CELLULAR);
     test_wifi_cleanup(&w);
 }
 

@@ -45,7 +45,8 @@ void slsi_ims_set_handover_timeouts(BinderExtIms* ims, guint ho_ms,
     guint ho_retry_ms);
 
 /* Back-off limits (default 30 s doubling up to 30 min), and the time
- * allowed for a deregistration. For tests. */
+ * allowed for a deregistration. retry_min_ms also caps the wait before
+ * GET_IMS_SUPPORT_SERVICE is asked again (default 5 s). For tests. */
 void slsi_ims_set_timeouts(BinderExtIms* ims, guint retry_min_ms,
     guint retry_max_ms, guint dereg_ms);
 

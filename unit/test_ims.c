@@ -193,17 +193,28 @@ test_radio_state(
 }
 
 static
+gboolean
+test_tick(
+    gpointer data)
+{
+    return G_SOURCE_CONTINUE;
+}
+
+static
 void
 test_run_until(
     gboolean (*done)(Test* t),
     Test* t)
 {
     const gint64 end = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+    /* Wakes the loop, so that it gives up even if nothing else happens */
+    const guint tick = g_timeout_add(100, test_tick, NULL);
 
     while (!done(t)) {
         g_assert_cmpint(g_get_monotonic_time(), < ,end);
         g_main_context_iteration(NULL, TRUE);
     }
+    g_source_remove(tick);
 }
 
 static
@@ -1518,6 +1529,78 @@ test_rejected(
     test_cleanup(&t);
 }
 
+/* Up to the stack's start, with GET_IMS_SUPPORT_SERVICE unanswered */
+static
+void
+test_start_no_support(
+    Test* t)
+{
+    test_init(t);
+    test_respond(t, SLSI_REQ_AIMS_STACK_STOP_REQ, 0);
+    test_respond(t, SLSI_REQ_AIMS_XCAPM_STOP_REQ, 0);
+    slsi_ims_set_sim_ready(t->ims, TRUE);
+    test_respond(t, SLSI_REQ_AIMS_STACK_START_REQ, 0);
+    test_set_registration(t, TRUE);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE), == ,1);
+}
+
+static
+gboolean
+test_support_asked_again(
+    Test* t)
+{
+    return test_count(t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE) == 2;
+}
+
+/* GET_IMS_SUPPORT_SERVICE failed or timed out: it's asked again */
+static
+void
+test_support_retry(
+    void)
+{
+    static const int errors[] = { SLSI_STATUS_TIMEOUT, 2 };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS(errors); i++) {
+        Test t;
+
+        test_start_no_support(&t);
+        test_respond(&t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, errors[i]);
+        /* No VoPS known, no IMS data call */
+        g_assert(!test_wanted(&t));
+        test_run_until(test_support_asked_again, &t);
+        test_respond_data(&t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, support_lte,
+            sizeof(support_lte));
+        g_assert(test_wanted(&t));
+        test_cleanup(&t);
+    }
+}
+
+/* IMS_SUPPORT_SERVICE came before the retry: no need to ask again */
+static
+void
+test_support_retry_ind(
+    void)
+{
+    Test t;
+
+    test_start_no_support(&t);
+    test_respond(&t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, SLSI_STATUS_TIMEOUT);
+    test_transport_indicate(t.tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE, ind_lte,
+        sizeof(ind_lte));
+    g_assert(test_wanted(&t));
+    /* Well past the retry (retry_min_ms, 10 ms) */
+    {
+        const gint64 end = g_get_monotonic_time() + 100 * 1000;
+
+        while (g_get_monotonic_time() < end) {
+            g_main_context_iteration(NULL, FALSE);
+        }
+    }
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE), == ,1);
+    test_cleanup(&t);
+}
+
 static
 void
 test_retrying(
@@ -2006,6 +2089,8 @@ main(
     g_test_add_func(TEST_("disconnect_add_pdn"), test_disconnect_add_pdn);
     g_test_add_func(TEST_("disconnect_menu"), test_disconnect_menu);
     g_test_add_func(TEST_("rejected"), test_rejected);
+    g_test_add_func(TEST_("support_retry"), test_support_retry);
+    g_test_add_func(TEST_("support_retry_ind"), test_support_retry_ind);
     g_test_add_func(TEST_("retrying"), test_retrying);
     g_test_add_func(TEST_("add_pdn_failed"), test_add_pdn_failed);
     g_test_add_func(TEST_("deregister"), test_deregister);

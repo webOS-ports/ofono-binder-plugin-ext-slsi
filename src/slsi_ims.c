@@ -69,6 +69,7 @@
 #define RETRY_MAX_MS    (30 * 60 * 1000)
 #define DEREG_MS        (6 * 1000)
 #define STACK_RETRY_MS  (10 * 1000)
+#define SUPPORT_RETRY_MS (5 * 1000)
 
 #define VOWIFI_ENV      "ims.env"
 #define VOWIFI_HOLD     "hold"
@@ -148,6 +149,8 @@ typedef struct slsi_ims {
     SLSI_STACK_STATE stack;
     guint stack_req[2];
     guint stack_retry_id;
+    guint support_retry_id;
+    guint support_retry_ms;
     gboolean radio_unavailable;
     gboolean sim_ready;
     gboolean registration_on;
@@ -227,6 +230,7 @@ static guint slsi_ims_signals[SIGNAL_COUNT] = { 0 };
 
 static void slsi_ims_update(SlsiIms* self);
 static gboolean slsi_ims_stack_retry(gpointer user_data);
+static void slsi_ims_get_support(SlsiIms* self);
 static void slsi_ims_send_pdn(SlsiIms* self);
 static void slsi_ims_start_pdn(SlsiIms* self);
 static void slsi_ims_update_wifi(SlsiIms* self);
@@ -491,6 +495,7 @@ slsi_ims_cancel_all(
     slsi_ims_cancel(self, &self->support_req);
     slsi_ims_cancel(self, &self->pdn_req);
     gutil_source_clear(&self->stack_retry_id);
+    gutil_source_clear(&self->support_retry_id);
     gutil_source_clear(&self->dereg_id);
 }
 
@@ -515,6 +520,21 @@ slsi_ims_forget(
  *==========================================================================*/
 
 static
+gboolean
+slsi_ims_support_retry(
+    gpointer user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->support_retry_id = 0;
+    /* Not if IMS_SUPPORT_SERVICE came meanwhile, or the stack went */
+    if (self->stack == STACK_STARTED && !self->have_service) {
+        slsi_ims_get_support(self);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static
 void
 slsi_ims_support_service_resp(
     SlsiRadioExt* ext,
@@ -526,12 +546,27 @@ slsi_ims_support_service_resp(
     SlsiIms* self = THIS(user_data);
 
     self->support_req = 0;
-    if (status != SLSI_STATUS_SUCCESS) {
-        WARN_(self, "GET_IMS_SUPPORT_SERVICE failed: %d", status);
-    } else if (!slsi_ims_msg_parse_support_service_resp(
-        slsi_radio_ext_protocol(ext), data, len,
-        &self->service)) {
-        WARN_(self, "GET_IMS_SUPPORT_SERVICE: bad answer");
+    if (status == SLSI_STATUS_DISCONNECTED) {
+        /* rild went, and the connected handler starts over */
+        return;
+    } else if (status != SLSI_STATUS_SUCCESS ||
+        !slsi_ims_msg_parse_support_service_resp(
+        slsi_radio_ext_protocol(ext), data, len, &self->service)) {
+        /*
+         * Until IMS_SUPPORT_SERVICE comes by itself (on a change, which
+         * may be minutes away) there's no VoPS to register on: ask again.
+         * A Pixel 9a's radioExternal didn't answer the first one in one
+         * boot of ten, which cost two minutes of VoLTE.
+         */
+        if (status != SLSI_STATUS_SUCCESS) {
+            WARN_(self, "GET_IMS_SUPPORT_SERVICE failed: %d", status);
+        } else {
+            WARN_(self, "GET_IMS_SUPPORT_SERVICE: bad answer");
+        }
+        if (!self->support_retry_id) {
+            self->support_retry_id = g_timeout_add(self->support_retry_ms,
+                slsi_ims_support_retry, self);
+        }
     } else {
         self->have_service = TRUE;
         DBG_(self, "VoPS %u, RAT %u, registration %u", self->service.vops,
@@ -559,10 +594,7 @@ slsi_ims_stack_started(
         self->stack = STACK_STARTED;
         self->menu_sent = FALSE;
         self->oma_dm_sent = FALSE;
-        slsi_ims_cancel(self, &self->support_req);
-        self->support_req = slsi_radio_ext_request(self->ext, self->slot,
-            SLSI_REQ_GET_IMS_SUPPORT_SERVICE, NULL, 0,
-            slsi_ims_support_service_resp, NULL, self);
+        slsi_ims_get_support(self);
         if (self->have_call && self->registration_on &&
             self->pdn_state == PDN_NONE) {
             /* The call outlived the modem's IMS stack (a modem reset) */
@@ -699,6 +731,18 @@ slsi_ims_update(
 {
     slsi_ims_update_stack(self);
     slsi_ims_update_wanted(self);
+}
+
+static
+void
+slsi_ims_get_support(
+    SlsiIms* self)
+{
+    gutil_source_clear(&self->support_retry_id);
+    slsi_ims_cancel(self, &self->support_req);
+    self->support_req = slsi_radio_ext_request(self->ext, self->slot,
+        SLSI_REQ_GET_IMS_SUPPORT_SERVICE, NULL, 0,
+        slsi_ims_support_service_resp, NULL, self);
 }
 
 static
@@ -1802,6 +1846,7 @@ slsi_ims_set_timeouts(
     self->retry_min_ms = self->retry_ms = retry_min_ms;
     self->retry_max_ms = retry_max_ms;
     self->dereg_ms = dereg_ms;
+    self->support_retry_ms = MIN(SUPPORT_RETRY_MS, retry_min_ms);
 }
 
 /*==========================================================================*
@@ -1815,6 +1860,7 @@ slsi_ims_init(
 {
     self->state = BINDER_EXT_IMS_STATE_NOT_REGISTERED;
     self->retry_min_ms = self->retry_ms = RETRY_MIN_MS;
+    self->support_retry_ms = SUPPORT_RETRY_MS;
     self->retry_max_ms = RETRY_MAX_MS;
     self->dereg_ms = DEREG_MS;
     self->ho_ms = HO_WIFI_MS;

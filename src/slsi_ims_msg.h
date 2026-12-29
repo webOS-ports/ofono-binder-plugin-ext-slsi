@@ -97,6 +97,9 @@ typedef struct slsi_ims_config {
      * while IMS goes over LTE. NULL: no VoWiFi.
      */
     const char* vowifi_dir;
+    /* Our modem's path in oFono: luneos-vowifi's modem file there names
+     * the one whose SIM the tunnel is for. NULL: the tunnel is ours. */
+    const char* vowifi_modem;
     /* Hand IMS over to Wi-Fi whenever the tunnel can come up; otherwise
      * (the default, T-Mobile US's) Wi-Fi only without VoPS on LTE */
     gboolean vowifi_wifi_preferred;

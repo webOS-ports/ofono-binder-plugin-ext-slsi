@@ -830,6 +830,310 @@ test_wifi_stale_hold(
 }
 
 /*==========================================================================*
+ * Two SIMs, one tunnel
+ *==========================================================================*/
+
+typedef struct test_modems {
+    char* dir;
+    char* env;
+    char* hold;
+    char* modem;
+    char* handover;
+} TestModems;
+
+static
+void
+test_modems_init(
+    TestModems* m,
+    const char* owner)
+{
+    m->dir = g_dir_make_tmp("test_ims_XXXXXX", NULL);
+    g_assert(m->dir);
+    m->env = g_build_filename(m->dir, "ims.env", NULL);
+    m->hold = g_build_filename(m->dir, "hold", NULL);
+    m->modem = g_build_filename(m->dir, "modem", NULL);
+    m->handover = g_build_filename(m->dir, "handover", NULL);
+    if (owner) {
+        g_assert(g_file_set_contents(m->modem, owner, -1, NULL));
+    }
+}
+
+static
+void
+test_modems_cleanup(
+    TestModems* m)
+{
+    g_assert(!g_file_test(m->hold, G_FILE_TEST_EXISTS));
+    g_unlink(m->env);
+    g_unlink(m->modem);
+    g_unlink(m->handover);
+    g_assert_cmpint(g_rmdir(m->dir), == ,0);
+    g_free(m->dir);
+    g_free(m->env);
+    g_free(m->hold);
+    g_free(m->modem);
+    g_free(m->handover);
+}
+
+/* A slot of the modem at that path, as far as test_wifi_init() goes */
+static
+void
+test_modems_slot(
+    TestModems* m,
+    Test* t,
+    const char* path,
+    const guint8* support,
+    gsize support_len,
+    gboolean wifi_preferred)
+{
+    SlsiImsConfig config;
+
+    memset(t, 0, sizeof(*t));
+    memset(&config, 0, sizeof(config));
+    config.vowifi_dir = m->dir;
+    config.vowifi_modem = path;
+    config.vowifi_wifi_preferred = wifi_preferred;
+    t->tt = test_transport_new();
+    t->ext = slsi_radio_ext_new(&t->tt->t);
+    t->ims = slsi_ims_new(t->ext, 0, &config, path);
+    slsi_ims_set_timeouts(t->ims, 10, 40, 20);
+    slsi_ims_set_handover_timeouts(t->ims, 30, 60 * 1000);
+    test_respond(t, SLSI_REQ_AIMS_STACK_STOP_REQ, 0);
+    test_respond(t, SLSI_REQ_AIMS_XCAPM_STOP_REQ, 0);
+    slsi_ims_set_sim_ready(t->ims, TRUE);
+    test_respond(t, SLSI_REQ_AIMS_STACK_START_REQ, 0);
+    test_respond_data(t, SLSI_REQ_GET_IMS_SUPPORT_SERVICE, support,
+        support_len);
+    test_set_registration(t, TRUE);
+}
+
+static
+int
+test_modems_holder(
+    TestModems* m)
+{
+    char* text = NULL;
+    int pid = 0;
+
+    if (g_file_get_contents(m->hold, &text, NULL, NULL)) {
+        pid = atoi(text);
+        g_free(text);
+    }
+    return pid;
+}
+
+/* The tunnel is for another SIM: not there for us, and its files not ours */
+static
+void
+test_modems_other(
+    void)
+{
+    TestModems m;
+    Test t;
+
+    test_modems_init(&m, "/ril_0\n");
+    /* The other slot's, in this ofonod */
+    g_assert(g_file_set_contents(m.hold, "1\n", -1, NULL));
+    g_assert(g_file_set_contents(m.handover, "VOWIFI_HO_VIP4=10.0.0.1\n",
+        -1, NULL));
+    g_assert(g_file_set_contents(m.env, test_env, -1, NULL));
+    test_modems_slot(&m, &t, "/ril_1", support_none, sizeof(support_none),
+        FALSE);
+    g_assert_cmpint(test_modems_holder(&m), == ,1);
+    g_assert(g_file_test(m.handover, G_FILE_TEST_EXISTS));
+    /* No registration over the tunnel */
+    g_assert(!test_wanted(&t));
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,0);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_HIDDEN_MENU), == ,0);
+    g_assert_cmpint(test_state(&t), == ,
+        BINDER_EXT_IMS_STATE_NOT_REGISTERED);
+
+    /* On LTE it holds nothing down */
+    test_transport_indicate(t.tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_lte, sizeof(ind_lte));
+    g_assert(test_wanted(&t));
+    g_assert_cmpint(test_modems_holder(&m), == ,1);
+    test_transport_indicate(t.tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    g_assert(!test_wanted(&t));
+    g_assert_cmpint(test_modems_holder(&m), == ,1);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,0);
+
+    /* The tunnel becomes ours: what was left there goes, and we register */
+    g_assert(g_file_set_contents(m.modem, "/ril_1\n", -1, NULL));
+    slsi_ims_vowifi_reload(t.ims);
+    g_assert(!g_file_test(m.hold, G_FILE_TEST_EXISTS));
+    g_assert(!g_file_test(m.handover, G_FILE_TEST_EXISTS));
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,1);
+
+    /* And another's again: gone for us */
+    g_assert(g_file_set_contents(m.modem, "/ril_0", -1, NULL));
+    g_assert(g_file_set_contents(m.handover, "VOWIFI_HO_VIP4=10.0.0.1\n",
+        -1, NULL));
+    slsi_ims_vowifi_reload(t.ims);
+    g_assert(g_file_test(m.handover, G_FILE_TEST_EXISTS));
+    test_set_registration(&t, FALSE);
+    test_cleanup(&t);
+    g_assert(g_file_test(m.handover, G_FILE_TEST_EXISTS));
+    test_modems_cleanup(&m);
+}
+
+/* Without luneos-vowifi's modem file the tunnel is ours */
+static
+void
+test_modems_no_file(
+    void)
+{
+    TestModems m;
+    Test t;
+
+    test_modems_init(&m, NULL);
+    g_assert(g_file_set_contents(m.hold, "1\n", -1, NULL));
+    test_modems_slot(&m, &t, "/ril_1", support_lte, sizeof(support_lte),
+        FALSE);
+    g_assert(test_wanted(&t));
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+    test_set_registration(&t, FALSE);
+    g_assert(!g_file_test(m.hold, G_FILE_TEST_EXISTS));
+
+    /* It comes, for the other one, while we hold */
+    test_set_registration(&t, TRUE);
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+    g_assert(g_file_set_contents(m.modem, "/ril_0\n", -1, NULL));
+    slsi_ims_vowifi_reload(t.ims);
+    g_assert(!g_file_test(m.hold, G_FILE_TEST_EXISTS));
+    test_cleanup(&t);
+    test_modems_cleanup(&m);
+}
+
+/* Wi-Fi first, registered over LTE, luneos-vowifi waiting for the hold to
+ * go: a handover for the tunnel's slot (test_ho_to_wifi), none for us */
+static
+void
+test_modems_no_handover(
+    void)
+{
+    TestModems m;
+    Test t;
+    char* pending;
+
+    test_modems_init(&m, "/ril_0\n");
+    test_modems_slot(&m, &t, "/ril_1", support_lte, sizeof(support_lte),
+        TRUE);
+    test_set_call(&t, test_addr, test_pcscf);
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(&t, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(&t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(&t, 2, 3, 0);
+    g_assert_cmpint(test_state(&t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+    pending = g_build_filename(m.dir, "pending", NULL);
+    g_assert(g_file_set_contents(pending, "", 0, NULL));
+    slsi_ims_vowifi_reload(t.ims);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,0);
+    g_assert(!g_file_test(m.handover, G_FILE_TEST_EXISTS));
+    g_assert_cmpint(test_state(&t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+
+    /* Ours now: over it goes */
+    g_assert(g_file_set_contents(m.modem, "/ril_1\n", -1, NULL));
+    slsi_ims_vowifi_reload(t.ims);
+    g_assert_cmpuint(test_count(&t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,1);
+    g_assert(g_file_test(m.handover, G_FILE_TEST_EXISTS));
+    g_unlink(pending);
+    g_free(pending);
+    test_cleanup(&t);
+    g_assert(!g_file_test(m.handover, G_FILE_TEST_EXISTS));
+    test_modems_cleanup(&m);
+}
+
+/* Two slots: one hold file, the tunnel's slot's, whichever hears first */
+static
+void
+test_modems_two(
+    void)
+{
+    TestModems m;
+    Test a, b;
+
+    test_modems_init(&m, "/ril_0\n");
+    test_modems_slot(&m, &a, "/ril_0", support_lte, sizeof(support_lte),
+        FALSE);
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+    /* The second slot's start leaves the first one's hold */
+    test_modems_slot(&m, &b, "/ril_1", support_lte, sizeof(support_lte),
+        FALSE);
+    g_assert(test_wanted(&a));
+    g_assert(test_wanted(&b));
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+
+    /* The second slot off LTE doesn't let the tunnel go */
+    test_transport_indicate(b.tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    g_assert(!test_wanted(&b));
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+    test_transport_indicate(b.tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_lte, sizeof(ind_lte));
+
+    /* The tunnel moves to the second: the new one hears first */
+    g_assert(g_file_set_contents(m.modem, "/ril_1\n", -1, NULL));
+    slsi_ims_vowifi_reload(b.ims);
+    slsi_ims_vowifi_reload(a.ims);
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+    /* ...and back: the old one hears first */
+    g_assert(g_file_set_contents(m.modem, "/ril_0\n", -1, NULL));
+    slsi_ims_vowifi_reload(b.ims);
+    g_assert(!g_file_test(m.hold, G_FILE_TEST_EXISTS));
+    slsi_ims_vowifi_reload(a.ims);
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+
+    /* To the second, which holds nothing: in either order */
+    test_transport_indicate(b.tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+    g_assert(g_file_set_contents(m.modem, "/ril_1\n", -1, NULL));
+    slsi_ims_vowifi_reload(b.ims);
+    g_assert(!g_file_test(m.hold, G_FILE_TEST_EXISTS));
+    slsi_ims_vowifi_reload(a.ims);
+    g_assert(!g_file_test(m.hold, G_FILE_TEST_EXISTS));
+    g_assert(g_file_set_contents(m.modem, "/ril_0\n", -1, NULL));
+    slsi_ims_vowifi_reload(a.ims);
+    slsi_ims_vowifi_reload(b.ims);
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+    g_assert(g_file_set_contents(m.modem, "/ril_1\n", -1, NULL));
+    slsi_ims_vowifi_reload(a.ims);
+    slsi_ims_vowifi_reload(b.ims);
+    g_assert(!g_file_test(m.hold, G_FILE_TEST_EXISTS));
+
+    /* The second registers over the tunnel, the first stays on LTE */
+    g_assert(g_file_set_contents(m.env, test_env, -1, NULL));
+    slsi_ims_vowifi_reload(a.ims);
+    slsi_ims_vowifi_reload(b.ims);
+    test_respond(&b, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    test_respond(&b, SLSI_REQ_AIMS_HIDDEN_MENU, 0);
+    g_assert_cmpuint(test_count(&b, SLSI_REQ_AIMS_COMMON_IMS_SVC_INFO), == ,1);
+    g_assert_cmpuint(test_count(&a, SLSI_REQ_AIMS_HIDDEN_MENU), == ,0);
+    g_assert(test_wanted(&a));
+    g_assert(!g_file_test(m.hold, G_FILE_TEST_EXISTS));
+
+    /* The holder goes first: its file with it, and no one's after */
+    g_unlink(m.env);
+    g_assert(g_file_set_contents(m.modem, "/ril_0\n", -1, NULL));
+    slsi_ims_vowifi_reload(a.ims);
+    slsi_ims_vowifi_reload(b.ims);
+    g_assert_cmpint(test_modems_holder(&m), == ,(int)getpid());
+    test_cleanup(&a);
+    g_assert(!g_file_test(m.hold, G_FILE_TEST_EXISTS));
+    g_assert(g_file_set_contents(m.hold, "1\n", -1, NULL));
+    g_assert(g_file_set_contents(m.modem, "/ril_5\n", -1, NULL));
+    slsi_ims_vowifi_reload(b.ims);
+    g_assert_cmpint(test_modems_holder(&m), == ,1);
+    g_unlink(m.hold);
+    test_cleanup(&b);
+    test_modems_cleanup(&m);
+}
+
+/*==========================================================================*
  * Handovers
  *==========================================================================*/
 
@@ -2246,6 +2550,10 @@ main(
     g_test_add_func(TEST_("wifi_deregister"), test_wifi_deregister);
     g_test_add_func(TEST_("wifi_no_pcscf"), test_wifi_no_pcscf);
     g_test_add_func(TEST_("wifi_stale_hold"), test_wifi_stale_hold);
+    g_test_add_func(TEST_("modems_other"), test_modems_other);
+    g_test_add_func(TEST_("modems_no_file"), test_modems_no_file);
+    g_test_add_func(TEST_("modems_no_handover"), test_modems_no_handover);
+    g_test_add_func(TEST_("modems_two"), test_modems_two);
     g_test_add_func(TEST_("ho_to_wifi"), test_ho_to_wifi);
     g_test_add_func(TEST_("ho_to_wifi_new_address"),
         test_ho_to_wifi_new_address);

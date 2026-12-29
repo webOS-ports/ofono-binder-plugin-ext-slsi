@@ -187,6 +187,7 @@ slsi_slot_new(
     vowifi = slsi_slot_param(params, "vowifi");
     if (!vowifi || g_ascii_strcasecmp(vowifi, "off")) {
         config.vowifi_dir = SLSI_SLOT_VOWIFI_DIR;
+        config.vowifi_modem = radio->modem;
         config.vowifi_wifi_preferred = vowifi &&
             !g_ascii_strcasecmp(vowifi, "preferred");
     }

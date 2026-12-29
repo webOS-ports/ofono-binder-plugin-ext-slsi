@@ -48,6 +48,10 @@ VoWiFi (slsi_ims.c, slsi_wifi.c)
   hands it over to Wi-Fi, asking the ePDG for the LTE addresses
   (/run/luneos-vowifi/handover, AIMS_HO_TO_WIFI_READY); voice over PS
   coming back hands it back to LTE. Untested on a phone.
+  With two SIMs there is still one tunnel, made with one SIM's identity:
+  luneos-vowifi names that SIM's modem in /run/luneos-vowifi/modem, and
+  only its slot uses the tunnel and writes the hold and handover files.
+  The other SIM's IMS goes over LTE, or not at all.
 
 Configuration
 -------------

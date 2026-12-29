@@ -64,6 +64,15 @@
  * traffic goes through the vendor's wfc-pkt-router. It stays on Wi-Fi
  * until the tunnel goes.
  *
+ * Two SIMs, one tunnel: luneos-vowifi makes it with one SIM's identity,
+ * and names that SIM's modem in its modem file. Only that slot registers
+ * over the tunnel, hands over to it, and writes the hold and handover
+ * files; to the other the tunnel isn't there, and its IMS goes over LTE
+ * or not at all. On a Pixel 6a both slots took the tunnel for theirs, and
+ * the one with IMS on LTE held it down under the one registering over it
+ * (29 Dec 2026). Without the file (an older luneos-vowifi) the tunnel is
+ * every slot's, as it was.
+ *
  * Two SIMs, one radio (DSDS): while one slot is in a call the other
  * can't listen, and the modem says so as voice over PS gone on that
  * slot. That is not LTE without voice, and no handover to Wi-Fi comes of
@@ -83,6 +92,7 @@
 #define VOWIFI_HOLD     "hold"
 #define VOWIFI_PENDING  "pending"
 #define VOWIFI_HANDOVER "handover"
+#define VOWIFI_MODEM    "modem"
 /* For the tunnel or LTE's data call to come up (luneos-vowifi waits up to
  * 60 s between tries and gives IKE 60 s), and between handovers */
 #define HO_WIFI_MS      (150 * 1000)
@@ -196,6 +206,12 @@ typedef struct slsi_ims {
 
     char* vowifi_env;
     char* vowifi_hold;
+    char* vowifi_modem;         /* the file that names the tunnel's modem */
+    char* modem;                /* ours */
+    GFileMonitor* modem_monitor;
+    gulong modem_monitor_id;
+    gboolean tunnel_ours;
+    gboolean hold_unknown;      /* the hold file may not be as we left it */
     GFileMonitor* vowifi_monitor;
     gulong vowifi_monitor_id;
     gboolean have_tunnel;
@@ -221,6 +237,8 @@ typedef struct slsi_ims {
 
 /* Every slot's, for what one has to know of the others */
 static GSList* slsi_ims_all = NULL;
+/* The one whose hold file is there: the slots share it */
+static const struct slsi_ims* slsi_ims_holder = NULL;
 
 static void slsi_ims_iface_init(BinderExtImsInterface* iface);
 GType slsi_ims_get_type(void) G_GNUC_INTERNAL;
@@ -251,6 +269,7 @@ static void slsi_ims_send_pdn(SlsiIms* self);
 static void slsi_ims_start_pdn(SlsiIms* self);
 static void slsi_ims_update_wifi(SlsiIms* self);
 static void slsi_ims_update_hold(SlsiIms* self);
+static gboolean slsi_ims_tunnel_ours(SlsiIms* self);
 static void slsi_ims_ho_end(SlsiIms* self, gboolean retry_later);
 static void slsi_ims_ho_done(SlsiIms* self, const SlsiPdnInfo* pdn);
 
@@ -1055,8 +1074,8 @@ slsi_ims_ho_file(
             g_error_free(error);
         }
         g_string_free(buf, TRUE);
-    } else if (self->vowifi_handover && unlink(self->vowifi_handover) &&
-        errno != ENOENT) {
+    } else if (self->vowifi_handover && self->tunnel_ours &&
+        unlink(self->vowifi_handover) && errno != ENOENT) {
         WARN_(self, "%s: %s", self->vowifi_handover, strerror(errno));
     }
 }
@@ -1319,8 +1338,22 @@ slsi_ims_update_hold(
     const gboolean hold = self->vowifi_hold && !self->on_wifi &&
         self->ho != HO_TO_WIFI && (self->wanted || self->have_call);
 
-    if (self->holding != hold && self->vowifi_hold) {
+    if (!self->tunnel_ours) {
+        /* The file is the tunnel's slot's, in this very process: ours
+         * goes unless that slot has written its own already */
+        if (slsi_ims_holder == self && self->vowifi_hold) {
+            slsi_ims_holder = NULL;
+            DBG_(self, "letting the Wi-Fi tunnel go");
+            if (unlink(self->vowifi_hold) && errno != ENOENT) {
+                WARN_(self, "%s: %s", self->vowifi_hold, strerror(errno));
+            }
+        }
+        self->holding = FALSE;
+    } else if ((self->holding != hold || self->hold_unknown) &&
+        self->vowifi_hold) {
         GError* error = NULL;
+
+        self->hold_unknown = FALSE;
 
         if (hold) {
             char* dir = g_path_get_dirname(self->vowifi_hold);
@@ -1335,8 +1368,10 @@ slsi_ims_update_hold(
             }
             g_free(pid);
             g_free(dir);
+            slsi_ims_holder = self;
         } else {
             DBG_(self, "letting the Wi-Fi tunnel go");
+            slsi_ims_holder = NULL;
             if (unlink(self->vowifi_hold) && errno != ENOENT) {
                 WARN_(self, "%s: %s", self->vowifi_hold, strerror(errno));
             }
@@ -1790,6 +1825,9 @@ slsi_ims_new(
                 VOWIFI_PENDING, NULL);
             self->vowifi_handover = g_build_filename(config->vowifi_dir,
                 VOWIFI_HANDOVER, NULL);
+            self->vowifi_modem = g_build_filename(config->vowifi_dir,
+                VOWIFI_MODEM, NULL);
+            self->modem = g_strdup(config->vowifi_modem);
             self->wifi_preferred = config->vowifi_wifi_preferred;
             /* The directory may come later: GLib watches for it */
             env = g_file_new_for_path(self->vowifi_env);
@@ -1810,6 +1848,15 @@ slsi_ims_new(
                     G_CALLBACK(slsi_ims_vowifi_changed), self);
             }
             g_object_unref(env);
+            env = g_file_new_for_path(self->vowifi_modem);
+            self->modem_monitor = g_file_monitor_file(env,
+                G_FILE_MONITOR_NONE, NULL, NULL);
+            if (self->modem_monitor) {
+                self->modem_monitor_id = g_signal_connect(
+                    self->modem_monitor, "changed",
+                    G_CALLBACK(slsi_ims_vowifi_changed), self);
+            }
+            g_object_unref(env);
         }
     }
 
@@ -1825,9 +1872,13 @@ slsi_ims_new(
         slsi_radio_ext_add_indication_handler(e, slot,
             SLSI_IND_AIMS_REGISTRATION, slsi_ims_registration_ind, self);
 
+    self->tunnel_ours = TRUE;
     if (self->vowifi_env) {
-        /* A hold or handover file left by an ofonod before us is no one's */
-        if (unlink(self->vowifi_hold) && errno != ENOENT) {
+        /* A hold or handover file left by an ofonod before us is no one's;
+         * one of the tunnel's slot in this ofonod is not ours to take */
+        self->tunnel_ours = slsi_ims_tunnel_ours(self);
+        if (self->tunnel_ours && unlink(self->vowifi_hold) &&
+            errno != ENOENT) {
             WARN_(self, "%s: %s", self->vowifi_hold, strerror(errno));
         }
         slsi_ims_ho_file(self, NULL);
@@ -1857,6 +1908,24 @@ slsi_ims_set_sim_ready(
     }
 }
 
+/* Whether luneos-vowifi's tunnel is for our SIM: its modem file names
+ * our modem, or there is none (an older luneos-vowifi, or not yet) */
+static
+gboolean
+slsi_ims_tunnel_ours(
+    SlsiIms* self)
+{
+    gboolean ours = TRUE;
+    char* text = NULL;
+
+    if (self->modem && self->vowifi_modem &&
+        g_file_get_contents(self->vowifi_modem, &text, NULL, NULL)) {
+        ours = !strcmp(g_strstrip(text), self->modem);
+        g_free(text);
+    }
+    return ours;
+}
+
 void
 slsi_ims_vowifi_reload(
     BinderExtIms* ims)
@@ -1865,9 +1934,22 @@ slsi_ims_vowifi_reload(
     SlsiWifiTunnel tunnel;
     gboolean have = FALSE;
     char* text = NULL;
+    const gboolean ours = slsi_ims_tunnel_ours(self);
 
-    if (self->vowifi_env && g_file_get_contents(self->vowifi_env, &text,
-        NULL, NULL)) {
+    if (self->tunnel_ours != ours) {
+        INFO_(self, "the Wi-Fi tunnel is %s", ours ? "for this SIM" :
+            "for another SIM");
+        self->tunnel_ours = ours;
+        if (ours) {
+            /* What the other slot left there goes or becomes ours */
+            self->hold_unknown = TRUE;
+            if (self->ho != HO_TO_WIFI) {
+                slsi_ims_ho_file(self, NULL);
+            }
+        }
+    }
+    if (ours && self->vowifi_env && g_file_get_contents(self->vowifi_env,
+        &text, NULL, NULL)) {
         have = slsi_wifi_tunnel_parse(&tunnel, text);
         g_free(text);
     }
@@ -1892,7 +1974,7 @@ slsi_ims_vowifi_reload(
             slsi_ims_wifi_tunnel_changed(self);
         }
     }
-    self->tunnel_pending = self->vowifi_pending &&
+    self->tunnel_pending = ours && self->vowifi_pending &&
         g_file_test(self->vowifi_pending, G_FILE_TEST_EXISTS);
     slsi_ims_update_wanted(self);
 }
@@ -2003,6 +2085,12 @@ slsi_ims_finalize(
         g_file_monitor_cancel(self->pending_monitor);
         g_object_unref(self->pending_monitor);
     }
+    if (self->modem_monitor) {
+        g_signal_handler_disconnect(self->modem_monitor,
+            self->modem_monitor_id);
+        g_file_monitor_cancel(self->modem_monitor);
+        g_object_unref(self->modem_monitor);
+    }
     gutil_source_clear(&self->ho_id);
     gutil_source_clear(&self->ho_retry_id);
     gutil_source_clear(&self->peer_call_id);
@@ -2013,10 +2101,15 @@ slsi_ims_finalize(
     if (self->holding) {
         unlink(self->vowifi_hold);
     }
+    if (slsi_ims_holder == self) {
+        slsi_ims_holder = NULL;
+    }
     g_free(self->vowifi_env);
     g_free(self->vowifi_hold);
     g_free(self->vowifi_pending);
     g_free(self->vowifi_handover);
+    g_free(self->vowifi_modem);
+    g_free(self->modem);
     for (i = 0; i < G_N_ELEMENTS(self->id_strings); i++) {
         g_free(self->id_strings[i]);
     }

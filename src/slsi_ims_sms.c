@@ -41,6 +41,8 @@ typedef struct slsi_ims_sms_report {
 enum slsi_ims_sms_ext_events {
     EXT_EVENT_NEW_SMS,
     EXT_EVENT_STATUS_REPORT,
+    EXT_EVENT_CONNECTED,
+    EXT_EVENT_RADIO_STATE,
     EXT_EVENT_COUNT
 };
 
@@ -480,6 +482,55 @@ slsi_ims_sms_iface_init(
     iface->remove_handler = slsi_ims_sms_remove_handler;
 }
 
+/*
+ * The modem's ids for what came in belong to the modem, and to rild's
+ * client, as they were: after either is gone an ack with one of them is
+ * for nothing, and an id left in the queue would have every later SMS
+ * acked with the one before it.
+ */
+static
+void
+slsi_ims_sms_forget(
+    SlsiImsSms* self)
+{
+    if (!g_queue_is_empty(&self->incoming) || self->reports) {
+        WARN_(self, "%u SMS and %u status reports left unacked",
+            g_queue_get_length(&self->incoming),
+            g_slist_length(self->reports));
+        g_queue_clear(&self->incoming);
+        g_slist_free_full(self->reports, g_free);
+        self->reports = NULL;
+    }
+}
+
+static
+void
+slsi_ims_sms_radio_state_ind(
+    SlsiRadioExt* ext,
+    int slot,
+    guint msg_id,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    /* RADIO_STATE_UNAVAILABLE: a modem reset */
+    if (len >= 4 && data[0] == 1 && !data[1] && !data[2] && !data[3]) {
+        slsi_ims_sms_forget(THIS(user_data));
+    }
+}
+
+static
+void
+slsi_ims_sms_connected(
+    SlsiRadioExt* ext,
+    gboolean connected,
+    void* user_data)
+{
+    if (!connected) {
+        slsi_ims_sms_forget(THIS(user_data));
+    }
+}
+
 /*==========================================================================*
  * API
  *==========================================================================*/
@@ -502,6 +553,13 @@ slsi_ims_sms_new(
     self->ext_id[EXT_EVENT_STATUS_REPORT] =
         slsi_radio_ext_add_indication_handler(ext, slot,
             SLSI_IND_AIMS_NEW_SMS_STATUS_REPORT, slsi_ims_sms_report_ind,
+            self);
+    self->ext_id[EXT_EVENT_CONNECTED] =
+        slsi_radio_ext_add_connected_handler(ext, slsi_ims_sms_connected,
+            self);
+    self->ext_id[EXT_EVENT_RADIO_STATE] =
+        slsi_radio_ext_add_indication_handler(ext, slot,
+            SLSI_IND_RADIO_STATE_CHANGED, slsi_ims_sms_radio_state_ind,
             self);
     return BINDER_EXT_SMS(self);
 }

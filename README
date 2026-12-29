@@ -23,8 +23,9 @@ Registration (slsi_ims.c)
   and reports the modem's registration state.
 
 Calls (slsi_ims_call.c)
-  Dial, answer, reject, hang up, hold, resume, swap, conference (merge),
-  DTMF, consultative transfer and deflection. Speech goes between the
+  Dial, answer, reject, hang up, hold, resume, swap, conference (merge,
+  hanging up one party or all of it), DTMF, consultative transfer and
+  deflection. Speech goes between the
   modem and the audio DSP, as for a CS call. Emergency numbers, and any
   call for a minute after the network asks for CS fallback, are left to
   the plugin's IRadio path. After an SRVCC the calls go to IRadio.

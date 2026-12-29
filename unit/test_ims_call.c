@@ -1513,6 +1513,187 @@ test_conf_init(
     t->changed = t->disconnects = t->completed = t->destroyed = 0;
 }
 
+/* A conference on hold: its members are still listed as active */
+static
+void
+test_conf_hold(
+    void)
+{
+    Test t;
+
+    test_conf_init(&t, FALSE);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_HOLDING, 0, test_conf_two, 2, "", 0, FALSE));
+    g_assert_cmpint(test_call(&t, 1)->state, == ,
+        BINDER_EXT_CALL_STATE_HOLDING);
+    g_assert_cmpint(test_call(&t, 2)->state, == ,
+        BINDER_EXT_CALL_STATE_HOLDING);
+    g_assert_cmpint(test_call(&t, 3)->state, == ,
+        BINDER_EXT_CALL_STATE_HOLDING);
+    g_assert_cmpint(t.changed, == ,1);
+    g_assert(test_call(&t, 1)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY);
+
+    /* The same again changes nothing */
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_HOLDING, 0, test_conf_two, 2, "", 0, FALSE));
+    g_assert_cmpint(t.changed, == ,1);
+
+    /* And back */
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_ACTIVE, 0, test_conf_two, 2, "", 0, FALSE));
+    g_assert_cmpint(test_call(&t, 1)->state, == ,
+        BINDER_EXT_CALL_STATE_ACTIVE);
+    g_assert_cmpint(test_call(&t, 2)->state, == ,
+        BINDER_EXT_CALL_STATE_ACTIVE);
+    g_assert_cmpint(t.changed, == ,2);
+    g_assert_cmpuint(test_ncalls(&t), == ,3);
+    test_cleanup(&t);
+}
+
+/* The conference 9 on hold and a call of its own, 4 (the modem's 7) */
+static
+void
+test_conf_single(
+    Test* t,
+    guint conf_state,
+    guint single_state)
+{
+    test_conf_init(t, FALSE);
+    test_indicate(t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_HOLDING, 0, test_conf_two, 2, "", 0, FALSE));
+    test_indicate(t, SLSI_IND_AIMS_CALL_RING, test_ring(7, "tel:+3"));
+    test_indicate(t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(7, single_state, 0));
+    if (conf_state != SLSI_CALL_HOLDING) {
+        test_indicate(t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+            conf_state, 0, test_conf_two, 2, "", 0, FALSE));
+    }
+    g_assert_cmpuint(test_ncalls(t), == ,4);
+    g_assert(!(test_call(t, 4)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY));
+    test_transport_clear(t->tt);
+    t->changed = t->disconnects = t->completed = t->destroyed = 0;
+}
+
+/* A third call joins the conference there is: no merge, it's added */
+static
+void
+test_conf_add(
+    void)
+{
+    static const guint8 hold[] = { 1, 7 };
+    static const guint8 resume[] = { 2, 9 };
+    Test t;
+    gsize len;
+    const guint8* d;
+
+    test_conf_single(&t, SLSI_CALL_HOLDING, SLSI_CALL_ACTIVE);
+    g_assert(binder_ext_call_conference(t.call,
+        BINDER_EXT_CALL_CONFERENCE_FLAGS_NONE, test_complete, test_destroy,
+        &t));
+    g_assert_cmpuint(t.tt->frames->len, == ,1);
+    d = test_sent(&t, SLSI_REQ_AIMS_CALL_MANAGE, &len);
+    g_assert(!memcmp(d, hold, 2));
+    test_respond(&t, SLSI_REQ_AIMS_CALL_MANAGE, 0, NULL, 0);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(7, SLSI_CALL_HELD_BY_MO, 0));
+
+    d = test_sent(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, &len);
+    g_assert_cmpuint(len, == ,522);
+    g_assert_cmpuint(d[0], == ,0);      /* add */
+    g_assert_cmpuint(d[1], == ,9);
+    g_assert_cmpuint(d[4], == ,2);
+    g_assert_cmpuint(d[8], == ,7);
+    g_assert(!memcmp(d + 9, "+3", 3));
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    test_transport_clear(t.tt);
+    g_assert_cmpuint(t.tt->frames->len, == ,0);
+    g_assert_cmpint(t.completed, == ,0);
+
+    /* A removal's indication isn't this one's */
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_removed, sizeof(test_conf_removed));
+    g_assert_cmpuint(t.tt->frames->len, == ,0);
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_added, sizeof(test_conf_added));
+
+    /* In: the conference comes back */
+    d = test_sent(&t, SLSI_REQ_AIMS_CALL_MANAGE, &len);
+    g_assert(!memcmp(d, resume, 2));
+    test_respond(&t, SLSI_REQ_AIMS_CALL_MANAGE, 0, NULL, 0);
+    g_assert_cmpint(t.completed, == ,0);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_ACTIVE, 0, test_conf_three, 3, "", 0, FALSE));
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_OK);
+    g_assert_cmpuint(test_ncalls(&t), == ,4);
+    g_assert_cmpint(test_call(&t, 1)->state, == ,
+        BINDER_EXT_CALL_STATE_ACTIVE);
+    g_assert_cmpint(test_call(&t, 4)->state, == ,
+        BINDER_EXT_CALL_STATE_ACTIVE);
+    g_assert(test_call(&t, 4)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY);
+
+    /* A late one more has no one to tell */
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_added, sizeof(test_conf_added));
+    g_assert_cmpint(t.completed, == ,1);
+    test_cleanup(&t);
+}
+
+/* The modem won't add it; and what's held first */
+static
+void
+test_conf_add_fail(
+    void)
+{
+    static const guint8 hold_conf[] = { 1, 9 };
+    static const guint8 not_added[] = { 1, 9, 3, 0 };
+    Test t;
+    gsize len;
+    const guint8* d;
+
+    /* The conference active, the call held: the conference is held */
+    test_conf_single(&t, SLSI_CALL_ACTIVE, SLSI_CALL_HELD_BY_MO);
+    g_assert(binder_ext_call_conference(t.call,
+        BINDER_EXT_CALL_CONFERENCE_FLAGS_NONE, test_complete, test_destroy,
+        &t));
+    d = test_sent(&t, SLSI_REQ_AIMS_CALL_MANAGE, &len);
+    g_assert(!memcmp(d, hold_conf, 2));
+    test_respond(&t, SLSI_REQ_AIMS_CALL_MANAGE, 0, NULL, 0);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_HOLDING, 0, test_conf_two, 2, "", 0, FALSE));
+    d = test_sent(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, &len);
+    g_assert_cmpuint(d[0], == ,0);
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    test_transport_clear(t.tt);
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        not_added, sizeof(not_added));
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
+    g_assert_cmpuint(t.tt->frames->len, == ,0);
+    g_assert(!(test_call(&t, 4)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY));
+    test_cleanup(&t);
+
+    /* Both held: nothing to hold first. The request itself refused */
+    test_conf_single(&t, SLSI_CALL_HOLDING, SLSI_CALL_HELD_BY_MO);
+    g_assert(binder_ext_call_conference(t.call,
+        BINDER_EXT_CALL_CONFERENCE_FLAGS_NONE, test_complete, test_destroy,
+        &t));
+    g_assert_cmpuint(t.tt->frames->len, == ,1);
+    g_assert(test_sent(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, &len));
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 1, NULL, 0);
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
+    test_cleanup(&t);
+
+    /* Dropped while the modem is at it */
+    test_conf_single(&t, SLSI_CALL_HOLDING, SLSI_CALL_HELD_BY_MO);
+    g_assert(binder_ext_call_conference(t.call,
+        BINDER_EXT_CALL_CONFERENCE_FLAGS_NONE, test_complete, test_destroy,
+        &t));
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    test_cleanup(&t);
+}
+
 static
 guint
 test_hangup(
@@ -1562,6 +1743,16 @@ test_msg_conf_remove(
     g_assert_cmpuint(d[4], == ,0);
     g_assert_cmpuint(d[8], == ,2);
     g_assert_cmpuint(d[9], == ,0);
+    g_bytes_unref(b);
+
+    b = slsi_call_msg_conf_add(9, 7, "0612");
+    d = g_bytes_get_data(b, &len);
+    g_assert_cmpuint(len, == ,522);
+    g_assert_cmpuint(d[0], == ,0);      /* add */
+    g_assert_cmpuint(d[1], == ,9);
+    g_assert_cmpuint(d[4], == ,4);
+    g_assert_cmpuint(d[8], == ,7);
+    g_assert(!memcmp(d + 9, "0612", 5));
     g_bytes_unref(b);
 }
 
@@ -2343,6 +2534,9 @@ main(
     g_test_add_func(TEST_("conf_released"), test_conf_released);
     g_test_add_func(TEST_("conf_cancel"), test_conf_cancel);
     g_test_add_func(TEST_("conf_gone"), test_conf_gone);
+    g_test_add_func(TEST_("conf_hold"), test_conf_hold);
+    g_test_add_func(TEST_("conf_add"), test_conf_add);
+    g_test_add_func(TEST_("conf_add_fail"), test_conf_add_fail);
     g_test_add_func(TEST_("dtmf"), test_dtmf);
     g_test_add_func(TEST_("transfer"), test_transfer);
     g_test_add_func(TEST_("deflect"), test_deflect);

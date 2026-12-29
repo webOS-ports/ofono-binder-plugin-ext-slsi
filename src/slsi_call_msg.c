@@ -187,8 +187,10 @@ slsi_call_msg_deflect(
     return slsi_call_msg_take(&w);
 }
 
+static
 GBytes*
-slsi_call_msg_conf_remove(
+slsi_call_msg_conf_user(
+    guint op,
     guint conf_id,
     guint call_id,
     const char* number)
@@ -200,16 +202,36 @@ slsi_call_msg_conf_remove(
     /*
      * RilReqConfCallAddRemoveUser: operation, conf_call_id, the number of
      * participants, then for each: number_len, call_id, number[513].
-     * Shannon's service removes one at a time.
+     * Shannon's service adds and removes one at a time.
      */
     slsi_writer_init(&w);
-    slsi_writer_u8(&w, SLSI_CONF_USER_REMOVE);
+    slsi_writer_u8(&w, op);
     slsi_writer_u8(&w, conf_id);
     slsi_writer_u16(&w, 1);
     slsi_writer_u32(&w, (guint32)n);
     slsi_writer_u8(&w, call_id);
     slsi_writer_fixed_str(&w, number, SLSI_CONF_USER_NUMBER_MAX);
     return slsi_call_msg_take(&w);
+}
+
+GBytes*
+slsi_call_msg_conf_add(
+    guint conf_id,
+    guint call_id,
+    const char* number)
+{
+    return slsi_call_msg_conf_user(SLSI_CONF_USER_ADD, conf_id, call_id,
+        number);
+}
+
+GBytes*
+slsi_call_msg_conf_remove(
+    guint conf_id,
+    guint call_id,
+    const char* number)
+{
+    return slsi_call_msg_conf_user(SLSI_CONF_USER_REMOVE, conf_id, call_id,
+        number);
 }
 
 GBytes*

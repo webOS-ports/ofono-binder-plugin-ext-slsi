@@ -40,7 +40,12 @@
  * Merge: the active call goes on hold, then AIMS_CALL_MANAGE merge.
  * Conference: the modem makes a call of its own for it and names the
  *     calls in it in that call's AIMS_CALL_STATUS. Those stay the calls
- *     oFono knows; the conference's own is kept from it. AIMS_HANGUP for
+ *     oFono knows; the conference's own is kept from it. Held, it's the
+ *     conference's state that says so, its members are still listed as
+ *     active. A merge with a conference there is refused (result 1, and
+ *     the 9a's modem restarted soon after): one more call is held, added
+ *     with AIMS_CONF_CALL_ADD_REMOVE_USER, and the conference resumed
+ *     when the indication says it's in. AIMS_HANGUP for
  *     one of them fails (status 1, a Pixel 9a and a 6a, 29 Dec 2026):
  *     one party goes with AIMS_CONF_CALL_ADD_REMOVE_USER, done when its
  *     indication says so, one at a time; the conference ends with
@@ -78,6 +83,7 @@ typedef enum slsi_call_step_type {
     STEP_MANAGE,    /* done when the modem says so */
     STEP_DIAL,      /* done when the call is there */
     STEP_TRANSFER,  /* done when the modem says so */
+    STEP_CONF_ADD,  /* done when the modem says so */
     STEP_CONF_REMOVE /* done when the modem says so, or the call is gone */
 } SLSI_CALL_STEP_TYPE;
 
@@ -605,6 +611,7 @@ slsi_ims_call_op_resp(
         break;
     case STEP_DIAL:
     case STEP_TRANSFER:
+    case STEP_CONF_ADD:
     case STEP_CONF_REMOVE:
         break;
     }
@@ -737,6 +744,29 @@ slsi_ims_call_transfer_done(
     }
 }
 
+/* The call is in the conference now, or the modem won't */
+static
+void
+slsi_ims_call_conf_add_done(
+    SlsiImsCall* self,
+    gboolean ok)
+{
+    GSList* l;
+
+    for (l = self->ops; l; l = l->next) {
+        SlsiCallOp* op = l->data;
+
+        if (op->waiting && op->step && op->step->type == STEP_CONF_ADD) {
+            if (ok) {
+                slsi_ims_call_op_step_done(op);
+            } else {
+                slsi_ims_call_op_done(op, BINDER_EXT_CALL_RESULT_ERROR);
+            }
+            return;
+        }
+    }
+}
+
 /* The party being removed is out, or the modem won't */
 static
 void
@@ -777,6 +807,26 @@ slsi_ims_call_find_conference(
         SlsiCall* call = g_ptr_array_index(self->calls, i);
 
         if (call->info.flags & BINDER_EXT_CALL_FLAG_MPTY) {
+            return call;
+        }
+    }
+    return NULL;
+}
+
+/* A call that's up and in no conference */
+static
+SlsiCall*
+slsi_ims_call_find_single(
+    SlsiImsCall* self)
+{
+    guint i;
+
+    for (i = 0; i < self->calls->len; i++) {
+        SlsiCall* call = g_ptr_array_index(self->calls, i);
+
+        if (!call->party && !(call->info.flags & BINDER_EXT_CALL_FLAG_MPTY) &&
+            (call->info.state == BINDER_EXT_CALL_STATE_ACTIVE ||
+            call->info.state == BINDER_EXT_CALL_STATE_HOLDING)) {
             return call;
         }
     }
@@ -1112,8 +1162,23 @@ slsi_ims_call_status_ind(
         }
         for (i = 0; i < status.n_members; i++) {
             const SlsiCallMember* m = status.members + i;
+            guint state = m->state;
 
-            if (slsi_ims_call_update(self, m->call_id, m->state, &status,
+            /*
+             * Held and resumed, it's the conference's state that says so:
+             * its members stay listed as active.
+             */
+            if (state != SLSI_CALL_RELEASED) {
+                switch (slsi_ims_call_state(status.state)) {
+                case BINDER_EXT_CALL_STATE_ACTIVE:
+                case BINDER_EXT_CALL_STATE_HOLDING:
+                    state = status.state;
+                    break;
+                default:
+                    break;
+                }
+            }
+            if (slsi_ims_call_update(self, m->call_id, state, &status,
                 TRUE)) {
                 changed = TRUE;
             }
@@ -1281,7 +1346,13 @@ slsi_ims_call_conf_user_ind(
     if (slsi_call_msg_parse_manage_ind(data, len, &ind)) {
         DBG_(self, "AIMS_CONF_CALL_ADD_REMOVE_USER %u for %u: result %u, "
             "error %u", ind.ss_type, ind.call_id, ind.result, ind.error);
-        if (ind.ss_type == SLSI_CONF_USER_REMOVE && self->removing &&
+        if (ind.ss_type == SLSI_CONF_USER_ADD) {
+            if (ind.result != 0) {
+                WARN_(self, "the modem won't add the call: result %u, "
+                    "error %u", ind.result, ind.error);
+            }
+            slsi_ims_call_conf_add_done(self, ind.result == 0);
+        } else if (ind.ss_type == SLSI_CONF_USER_REMOVE && self->removing &&
             self->removing->waiting) {
             if (ind.result != 0) {
                 WARN_(self, "the modem keeps the party: result %u, error %u",
@@ -1682,9 +1753,30 @@ slsi_ims_call_conference(
         BINDER_EXT_CALL_STATE_ACTIVE);
     const SlsiCall* held = slsi_ims_call_find_target(self,
         BINDER_EXT_CALL_STATE_HOLDING);
+    const SlsiCall* conf = slsi_ims_call_find_conference(self);
+    const SlsiCall* single = conf ? slsi_ims_call_find_single(self) : NULL;
     SlsiCallOp* op = slsi_ims_call_op_new(self, "conference");
 
-    if (held && (active || self->calls->len > 1)) {
+    if (single) {
+        /*
+         * There's a conference already, and the modem refuses a merge
+         * then. As Shannon's service does it: hold what's active, add the
+         * call, and resume the conference.
+         */
+        char* number = g_strconcat(
+            (single->info.toa == BINDER_EXT_TOA_INTERNATIONAL) ? "+" : "",
+            single->number, NULL);
+
+        if (active) {
+            slsi_ims_call_op_add_manage(op, SLSI_SS_HOLD, active->cp_id);
+        }
+        INFO_(self, "call %u joins the conference", single->info.call_id);
+        g_queue_push_tail(&op->steps, slsi_call_step_new(STEP_CONF_ADD,
+            SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER,
+            slsi_call_msg_conf_add(conf->cp_id, single->cp_id, number)));
+        slsi_ims_call_op_add_manage(op, SLSI_SS_RESUME, conf->cp_id);
+        g_free(number);
+    } else if (held && (active || self->calls->len > 1)) {
         /* Shannon's service holds the active one first */
         if (active) {
             slsi_ims_call_op_add_manage(op, SLSI_SS_HOLD, active->cp_id);

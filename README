@@ -24,7 +24,7 @@ Registration (slsi_ims.c)
 
 Calls (slsi_ims_call.c)
   Dial, answer, reject, hang up, hold, resume, swap, conference (merge,
-  hanging up one party or all of it), DTMF, consultative transfer and
+  adding a call, hold, hanging up one party or all of it), DTMF, consultative transfer and
   deflection. Speech goes between the
   modem and the audio DSP, as for a CS call. Emergency numbers, and any
   call for a minute after the network asks for CS fallback, are left to

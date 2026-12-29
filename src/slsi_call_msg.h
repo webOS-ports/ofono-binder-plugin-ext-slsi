@@ -87,6 +87,8 @@ GBytes* slsi_call_msg_deflect(guint call_id, const char* number);
 #define SLSI_CONF_USER_ADD      0
 #define SLSI_CONF_USER_REMOVE   1
 #define SLSI_CONF_USER_NUMBER_MAX 513
+GBytes* slsi_call_msg_conf_add(guint conf_id, guint call_id,
+    const char* number);
 GBytes* slsi_call_msg_conf_remove(guint conf_id, guint call_id,
     const char* number);
 

@@ -259,7 +259,7 @@ test_msg_requests(
     static const guint8 answer[] = { 1, 0, 1, 0, 0, 0 };
     static const guint8 hangup[] = { 7, 1, 2 };
     static const guint8 manage[] = { 6, 255 };
-    static const guint8 dtmf[] = { 3, 2, '#' };
+    static const guint8 dtmf[] = { 3, 0, '#' };
     static const guint8 frame[] = { 0, 2, 0x88, 0x77, 0x66, 0x55, 0x44,
         0x33, 0x22, 0x11 };
     static const guint8 media[] = { 9, 1 };
@@ -1933,7 +1933,7 @@ test_dtmf(
     d = test_sent(&t, SLSI_REQ_AIMS_SEND_DTMF, &len);
     g_assert_cmpuint(len, == ,3);
     g_assert_cmpuint(d[0], == ,5);
-    g_assert_cmpuint(d[1], == ,2);
+    g_assert_cmpuint(d[1], == ,0); /* one whole tone */
     g_assert_cmpuint(d[2], == ,'1');
     test_respond(&t, SLSI_REQ_AIMS_SEND_DTMF, 0, NULL, 0);
     d = test_sent(&t, SLSI_REQ_AIMS_SEND_DTMF, &len);

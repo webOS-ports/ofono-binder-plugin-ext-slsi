@@ -123,10 +123,13 @@ slsi_call_msg_dtmf(
 {
     SlsiWriter w;
 
-    /* RilReqSendDtmf: call_id, dtmf_type (always 2), the ASCII digit */
+    /*
+     * RilReqSendDtmf: call_id, dtmf_type, the ASCII digit. A stop with
+     * nothing started is refused (status 1).
+     */
     slsi_writer_init(&w);
     slsi_writer_u8(&w, call_id);
-    slsi_writer_u8(&w, 2);
+    slsi_writer_u8(&w, SLSI_DTMF_SEND);
     slsi_writer_u8(&w, (guint8)digit);
     return slsi_call_msg_take(&w);
 }

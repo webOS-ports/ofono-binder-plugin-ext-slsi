@@ -153,6 +153,7 @@ enum slsi_ims_ext_events {
     EXT_EVENT_RADIO_STATE,
     EXT_EVENT_SUPPORT_SERVICE,
     EXT_EVENT_REGISTRATION,
+    EXT_EVENT_THROTTLED,
     EXT_EVENT_COUNT
 };
 
@@ -1487,6 +1488,32 @@ slsi_ims_support_service_ind(
     }
 }
 
+/* Only said: the plugin's own retries decide when the data call is tried */
+static
+void
+slsi_ims_throttled_ind(
+    SlsiRadioExt* ext,
+    int slot,
+    guint msg_id,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    SlsiIms* self = THIS(user_data);
+    guint64 ms;
+    guint apn, cid;
+
+    if (!slsi_ims_msg_parse_throttled_ind(data, len, &ms, &apn, &cid)) {
+        WARN_(self, "bad IMS_THROTTLED_TIME");
+    } else if ((apn & SLSI_APN_TYPE_IMS) && ms) {
+        WARN_(self, "the network throttles the IMS data call for %"
+            G_GUINT64_FORMAT " s", (ms + 999) / 1000);
+    } else {
+        DBG_(self, "IMS_THROTTLED_TIME: %" G_GUINT64_FORMAT " ms, APN "
+            "types 0x%x, cid %u", ms, apn, cid);
+    }
+}
+
 static
 void
 slsi_ims_registration_ind(
@@ -1927,6 +1954,9 @@ slsi_ims_new(
     self->ext_id[EXT_EVENT_SUPPORT_SERVICE] =
         slsi_radio_ext_add_indication_handler(e, slot,
             SLSI_IND_IMS_SUPPORT_SERVICE, slsi_ims_support_service_ind, self);
+    self->ext_id[EXT_EVENT_THROTTLED] =
+        slsi_radio_ext_add_indication_handler(e, slot,
+            SLSI_IND_IMS_THROTTLED_TIME, slsi_ims_throttled_ind, self);
     self->ext_id[EXT_EVENT_REGISTRATION] =
         slsi_radio_ext_add_indication_handler(e, slot,
             SLSI_IND_AIMS_REGISTRATION, slsi_ims_registration_ind, self);

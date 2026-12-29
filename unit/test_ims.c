@@ -829,6 +829,43 @@ test_wifi_stale_hold(
     g_free(dir);
 }
 
+/* IMS_THROTTLED_TIME is only logged: nothing changes, whatever it says */
+static
+void
+test_throttled(
+    void)
+{
+    static const guint8 ims[] = {
+        0x60, 0xea, 0, 0,  0, 0, 0, 0,  0x40, 0, 0, 0,  1, 0, 0, 0
+    };
+    static const guint8 other[] = {
+        0x60, 0xea, 0, 0,  0, 0, 0, 0,  0x01, 0, 0, 0,  1, 0, 0, 0
+    };
+    static const guint8 over[] = {
+        0, 0, 0, 0,  0, 0, 0, 0,  0x40, 0, 0, 0,  1, 0, 0, 0
+    };
+    TestWifi w;
+    Test* t = &w.t;
+
+    test_wifi_init(&w, support_lte, sizeof(support_lte));
+    g_assert(test_wanted(t));
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_THROTTLED_TIME, ims,
+        sizeof(ims));
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_THROTTLED_TIME, other,
+        sizeof(other));
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_THROTTLED_TIME, over,
+        sizeof(over));
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_THROTTLED_TIME, ims, 7);
+    /* Another slot's is not ours */
+    test_transport_indicate(t->tt, 1, SLSI_IND_IMS_THROTTLED_TIME, ims,
+        sizeof(ims));
+    g_assert(test_wanted(t));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEREGISTRATION), == ,0);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_DEL_PDN_INFO), == ,0);
+    g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    test_wifi_cleanup(&w);
+}
+
 /*==========================================================================*
  * Two SIMs, one tunnel
  *==========================================================================*/
@@ -2658,6 +2695,7 @@ main(
     g_test_add_func(TEST_("wifi_deregister"), test_wifi_deregister);
     g_test_add_func(TEST_("wifi_no_pcscf"), test_wifi_no_pcscf);
     g_test_add_func(TEST_("wifi_stale_hold"), test_wifi_stale_hold);
+    g_test_add_func(TEST_("throttled"), test_throttled);
     g_test_add_func(TEST_("modems_other"), test_modems_other);
     g_test_add_func(TEST_("modems_no_file"), test_modems_no_file);
     g_test_add_func(TEST_("modems_no_handover"), test_modems_no_handover);

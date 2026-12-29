@@ -40,7 +40,11 @@ enum slsi_menu_tag {
     MENU_OS_VERSION = 776,
     MENU_IS_OMA_DM_UPDATE = 777,
     MENU_VOWIFI_EMERGENCY_PIDF = 1044,
-    MENU_VOLTE_EMERGENCY_PIDF = 1045
+    MENU_VOLTE_EMERGENCY_PIDF = 1045,
+    MENU_EPSFB_SILENT_RETRY_ERROR = 1080,
+    MENU_SILENT_RETRY = 1081,
+    MENU_SILENT_RETRY_ERROR = 1082,
+    MENU_RTT_SUPPORTED = 1084
 };
 
 /* AIMS_ADD_PDN_INFO constants */
@@ -201,6 +205,12 @@ slsi_ims_msg_hidden_menu(
         slsi_menu_str(&w, MENU_USER_AGENT, config->user_agent);
         slsi_menu_int(&w, MENU_VOWIFI_EMERGENCY_PIDF, 1);
         slsi_menu_int(&w, MENU_VOLTE_EMERGENCY_PIDF, 0);
+        /* No silent redial after a failed call, no real-time text: what
+         * Shannon's service sends where the SIM's policy says nothing */
+        slsi_menu_int(&w, MENU_EPSFB_SILENT_RETRY_ERROR, 0);
+        slsi_menu_int(&w, MENU_SILENT_RETRY, 0);
+        slsi_menu_int(&w, MENU_SILENT_RETRY_ERROR, 0);
+        slsi_menu_int(&w, MENU_RTT_SUPPORTED, 0);
     } else {
         /* omamobile's: the timers and the identity, as they are */
         slsi_menu_timers(&w);
@@ -595,6 +605,29 @@ slsi_ims_msg_parse_support_service_ind(
     slsi_reader_u8(&r, &sim);
     slsi_reader_u8(&r, &out->rat);
     slsi_reader_u8(&r, &out->reg_state);
+    return slsi_reader_ok(&r);
+}
+
+gboolean
+slsi_ims_msg_parse_throttled_ind(
+    const guint8* data,
+    gsize len,
+    guint64* ms,
+    guint* apn_types,
+    guint* cid)
+{
+    SlsiReader r;
+    guint32 lo = 0, hi = 0, apn = 0, id = 0;
+
+    /* RilIndThrottledTime: i64 ms, i32 apnTypeBitmask, i32 cid */
+    slsi_reader_init(&r, data, len);
+    slsi_reader_u32(&r, &lo);
+    slsi_reader_u32(&r, &hi);
+    slsi_reader_u32(&r, &apn);
+    slsi_reader_u32(&r, &id);
+    *ms = ((guint64)hi << 32) | lo;
+    *apn_types = apn;
+    *cid = id;
     return slsi_reader_ok(&r);
 }
 

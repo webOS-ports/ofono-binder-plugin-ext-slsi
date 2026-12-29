@@ -64,6 +64,12 @@
  * traffic goes through the vendor's wfc-pkt-router. It stays on Wi-Fi
  * until the tunnel goes.
  *
+ * No handover to LTE during a call of our own: LTE's IMS data call comes
+ * with an address of its own (the plugin can't ask for the tunnel's), the
+ * modem registers again, and the call ends with cause 113 a few seconds
+ * after LTE is back (Pixel 9a, 29 Dec 2026). The call stays on Wi-Fi and
+ * the handover follows when it has ended.
+ *
  * Two SIMs, one tunnel: luneos-vowifi makes it with one SIM's identity,
  * and names that SIM's modem in its modem file. Only that slot registers
  * over the tunnel, hands over to it, and writes the hold and handover
@@ -1296,6 +1302,11 @@ slsi_ims_ho_check(
         self->ho_id = g_timeout_add(self->ho_ms, slsi_ims_ho_timeout, self);
     } else if (self->on_wifi && !self->wifi_preferred &&
         slsi_ims_service_ok(self)) {
+        if (self->in_call) {
+            /* It would end the call: see the top */
+            DBG_(self, "no handover to LTE during a call");
+            return;
+        }
         INFO_(self, "handover to LTE");
         self->ho = HO_TO_LTE;
         self->ho_id = g_timeout_add(self->ho_ms, slsi_ims_ho_timeout, self);
@@ -2080,6 +2091,10 @@ slsi_ims_set_in_call(
         return;
     }
     self->in_call = in_call;
+    if (!in_call) {
+        /* A handover to LTE may have waited for the call to end */
+        slsi_ims_update_wanted(self);
+    }
     for (l = slsi_ims_all; l; l = l->next) {
         SlsiIms* other = l->data;
 

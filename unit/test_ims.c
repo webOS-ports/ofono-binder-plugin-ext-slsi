@@ -1818,6 +1818,45 @@ test_ho_to_lte(
     test_wifi_cleanup(&w);
 }
 
+/* LTE is back under a call over Wi-Fi: the handover waits for its end */
+static
+void
+test_ho_to_lte_in_call(
+    void)
+{
+    static const char* addr[] = { "10.45.0.7/32", NULL };
+    TestWifi w;
+    Test* t = &w.t;
+    gsize len;
+
+    test_wifi_init(&w, support_none, sizeof(support_none));
+    test_wifi_env(&w, test_env);
+    test_wifi_menus(&w, &len);
+    test_respond(t, SLSI_REQ_AIMS_ADD_PDN_INFO, 0);
+    test_registration(t, 2, 3, 0);
+    slsi_ims_set_in_call(t->ims, TRUE);
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_lte, sizeof(ind_lte));
+    g_assert(!test_wanted(t));
+    /* Whatever has us look again: still not */
+    slsi_ims_vowifi_reload(t->ims);
+    g_assert(!test_wanted(t));
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    g_assert_cmpint(binder_ext_ims_get_registration_technology(t->ims), == ,
+        BINDER_EXT_IMS_REGISTRATION_TECHNOLOGY_IWLAN);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,1);
+
+    /* The call ends: over to LTE */
+    slsi_ims_set_in_call(t->ims, FALSE);
+    g_assert(test_wanted(t));
+    test_set_call(t, addr, test_pcscf);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_ADD_PDN_INFO), == ,2);
+    g_assert_cmpuint(test_payload(t, SLSI_REQ_AIMS_ADD_PDN_INFO, &len)[32],
+        == ,1);
+    test_wifi_env(&w, NULL);
+    test_wifi_cleanup(&w);
+}
+
 static
 void
 test_ho_to_lte_new_address(
@@ -2716,6 +2755,7 @@ main(
     g_test_add_func(TEST_("ho_to_wifi_lost_both"),
         test_ho_to_wifi_lost_both);
     g_test_add_func(TEST_("ho_to_lte"), test_ho_to_lte);
+    g_test_add_func(TEST_("ho_to_lte_in_call"), test_ho_to_lte_in_call);
     g_test_add_func(TEST_("ho_to_lte_new_address"),
         test_ho_to_lte_new_address);
     g_test_add_func(TEST_("ho_to_lte_failed"), test_ho_to_lte_failed);

@@ -49,6 +49,7 @@ void slsi_ims_set_in_call(BinderExtIms* ims, gboolean in_call);
 /* How long after another slot's call no handover to Wi-Fi starts. For
  * tests. */
 void slsi_ims_set_peer_call_timeout(BinderExtIms* ims, guint ms);
+void slsi_ims_set_peer_wait(BinderExtIms* ims, guint ms);
 
 /* How long a handover may take, and the wait after a failed one. For
  * tests. */

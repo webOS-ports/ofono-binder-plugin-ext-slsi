@@ -80,6 +80,11 @@
  * the registration from under the call, which ended with cause 113 a few
  * seconds in (29 Dec 2026). So no handover to Wi-Fi starts while another
  * slot of the same rild is in a call, nor in the first seconds after it.
+ * The modem takes voice over PS away before oFono lists the other slot's
+ * call (a circuit switched one came in on a Lyca SIM, and the LTE slot
+ * beside it was on its way to Wi-Fi a moment earlier), so with another
+ * slot there and no call of our own the handover waits a few seconds for
+ * such a call to show.
  */
 
 #define RETRY_MIN_MS    (30 * 1000)
@@ -99,6 +104,8 @@
 #define HO_RETRY_MS     (5 * 60 * 1000)
 /* For voice over PS to be back on a slot after another slot's call */
 #define PEER_CALL_MS    (15 * 1000)
+/* For another slot's call to show after voice over PS went on this one */
+#define PEER_WAIT_MS    (3 * 1000)
 
 /* IMS_SUPPORT_SERVICE: Shannon's conn/RadioAccessTech and reg states */
 #define RAT_LTE         14
@@ -233,6 +240,9 @@ typedef struct slsi_ims {
     gboolean in_call;           /* this slot has a call */
     guint peer_call_id;         /* another slot's call ended just now */
     guint peer_call_ms;
+    guint peer_wait_id;         /* another slot's call may yet show */
+    guint peer_wait_ms;
+    gboolean peer_waited;
 } SlsiIms;
 
 /* Every slot's, for what one has to know of the others */
@@ -1205,7 +1215,44 @@ slsi_ims_peer_call_over(
     SlsiIms* self = THIS(user_data);
 
     self->peer_call_id = 0;
+    /* Its call has come and gone: nothing more to wait for */
+    self->peer_waited = TRUE;
     slsi_ims_update_wanted(self);
+    self->peer_waited = FALSE;
+    return G_SOURCE_REMOVE;
+}
+
+/* Another slot of our rild, whose call would take the radio */
+static
+gboolean
+slsi_ims_has_peer(
+    const SlsiIms* self)
+{
+    GSList* l;
+
+    for (l = slsi_ims_all; l; l = l->next) {
+        const SlsiIms* other = l->data;
+
+        if (other != self && other->ext == self->ext) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static void slsi_ims_ho_check(SlsiIms* self);
+
+static
+gboolean
+slsi_ims_peer_wait_over(
+    gpointer user_data)
+{
+    SlsiIms* self = THIS(user_data);
+
+    self->peer_wait_id = 0;
+    self->peer_waited = TRUE;
+    slsi_ims_ho_check(self);
+    self->peer_waited = FALSE;
     return G_SOURCE_REMOVE;
 }
 
@@ -1226,6 +1273,17 @@ slsi_ims_ho_check(
         if (slsi_ims_peer_busy(self)) {
             /* The radio is the other slot's for now: see the top */
             DBG_(self, "no handover to Wi-Fi during another slot's call");
+            return;
+        }
+        if (!self->peer_waited && !self->in_call && self->peer_wait_ms &&
+            slsi_ims_has_peer(self)) {
+            /* That call may be about to show: see the top */
+            if (!self->peer_wait_id) {
+                DBG_(self, "handover to Wi-Fi unless another slot's call "
+                    "shows");
+                self->peer_wait_id = g_timeout_add(self->peer_wait_ms,
+                    slsi_ims_peer_wait_over, self);
+            }
             return;
         }
         INFO_(self, "handover to Wi-Fi");
@@ -1799,6 +1857,7 @@ slsi_ims_new(
     self->ext = e;
     self->slot = slot;
     self->peer_call_ms = PEER_CALL_MS;
+    self->peer_wait_ms = PEER_WAIT_MS;
     slsi_ims_all = g_slist_prepend(slsi_ims_all, self);
     self->log_prefix = (log_prefix && log_prefix[0]) ?
         g_strconcat(log_prefix, " ", NULL) : g_strdup("");
@@ -2027,6 +2086,14 @@ slsi_ims_set_peer_call_timeout(
 }
 
 void
+slsi_ims_set_peer_wait(
+    BinderExtIms* ims,
+    guint ms)
+{
+    THIS(ims)->peer_wait_ms = ms;
+}
+
+void
 slsi_ims_set_timeouts(
     BinderExtIms* ims,
     guint retry_min_ms,
@@ -2094,6 +2161,7 @@ slsi_ims_finalize(
     gutil_source_clear(&self->ho_id);
     gutil_source_clear(&self->ho_retry_id);
     gutil_source_clear(&self->peer_call_id);
+    gutil_source_clear(&self->peer_wait_id);
     slsi_ims_all = g_slist_remove(slsi_ims_all, self);
     if (self->ho == HO_TO_WIFI) {
         slsi_ims_ho_file(self, NULL);

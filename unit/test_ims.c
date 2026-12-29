@@ -1094,6 +1094,130 @@ test_ho_to_wifi_no_vops(
     test_wifi_cleanup(&w);
 }
 
+static
+gboolean
+test_ho_started(
+    Test* t)
+{
+    return test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY) > 0;
+}
+
+static
+gboolean
+test_wait_done(
+    Test* t)
+{
+    return t->state_changes < 0;
+}
+
+static
+gboolean
+test_wait_end(
+    gpointer user_data)
+{
+    Test* t = user_data;
+
+    t->state_changes = -1;
+    return G_SOURCE_REMOVE;
+}
+
+/*
+ * Two SIMs, one radio: VoPS gone while the other slot is in a call, or
+ * just after, is not LTE without voice. No handover to Wi-Fi, which on a
+ * Pixel 6a took the other slot's call down.
+ */
+static
+void
+test_ho_to_wifi_peer_call(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    BinderExtIms* peer;
+
+    test_ho_lte_registered(&w, FALSE);
+    peer = slsi_ims_new(t->ext, 1, NULL, "peer");
+    slsi_ims_set_peer_call_timeout(t->ims, 30);
+
+    /* The other slot's call takes the radio */
+    slsi_ims_set_in_call(peer, TRUE);
+    slsi_ims_set_in_call(peer, TRUE);
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,0);
+    g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    g_assert(!test_ho_exists(&w));
+    g_assert_cmpint(test_state(t), == ,BINDER_EXT_IMS_STATE_REGISTERED);
+
+    /* It ends, and VoPS is back before the wait is over: nothing */
+    slsi_ims_set_in_call(peer, FALSE);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,0);
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_lte, sizeof(ind_lte));
+    g_timeout_add(80, test_wait_end, t);
+    test_run_until(test_wait_done, t);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,0);
+    g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+
+    /* Another call, and this time VoPS stays away: LTE has no voice */
+    slsi_ims_set_in_call(peer, TRUE);
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    slsi_ims_set_in_call(peer, FALSE);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,0);
+    /* Whatever has us look again meanwhile: the wait holds */
+    slsi_ims_vowifi_reload(t->ims);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,0);
+    g_assert(g_file_test(w.hold, G_FILE_TEST_EXISTS));
+    test_run_until(test_ho_started, t);
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,1);
+    g_assert(test_ho_exists(&w));
+    g_assert(!g_file_test(w.hold, G_FILE_TEST_EXISTS));
+
+    binder_ext_ims_unref(peer);
+    test_wifi_cleanup(&w);
+}
+
+/* Another rild's radio is not ours: its calls change nothing here */
+static
+void
+test_ho_to_wifi_other_rild(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    Test o;
+
+    test_ho_lte_registered(&w, FALSE);
+    test_init(&o);
+    slsi_ims_set_in_call(o.ims, TRUE);
+    test_transport_indicate(t->tt, 0, SLSI_IND_IMS_SUPPORT_SERVICE,
+        ind_none, sizeof(ind_none));
+    g_assert_cmpuint(test_count(t, SLSI_REQ_AIMS_HO_TO_WIFI_READY), == ,1);
+    slsi_ims_set_in_call(o.ims, FALSE);
+    test_cleanup(&o);
+    test_wifi_cleanup(&w);
+}
+
+/* A slot of its own with a call ends before the wait: nothing left behind */
+static
+void
+test_ho_peer_call_unref(
+    void)
+{
+    TestWifi w;
+    Test* t = &w.t;
+    BinderExtIms* peer;
+
+    test_ho_lte_registered(&w, FALSE);
+    peer = slsi_ims_new(t->ext, 1, NULL, "peer");
+    slsi_ims_set_in_call(peer, TRUE);
+    slsi_ims_set_in_call(peer, FALSE);
+    /* The wait is the default's 15 s: cleared with the object */
+    binder_ext_ims_unref(peer);
+    test_wifi_cleanup(&w);
+}
+
 /*
  * LTE goes (a fall back to 3G): the handover starts, the network takes
  * LTE's PDN and the modem ends the registration, all before the tunnel is
@@ -2127,6 +2251,9 @@ main(
         test_ho_to_wifi_new_address);
     g_test_add_func(TEST_("ho_to_wifi_failed"), test_ho_to_wifi_failed);
     g_test_add_func(TEST_("ho_to_wifi_no_vops"), test_ho_to_wifi_no_vops);
+    g_test_add_func(TEST_("ho_to_wifi_peer_call"), test_ho_to_wifi_peer_call);
+    g_test_add_func(TEST_("ho_to_wifi_other_rild"), test_ho_to_wifi_other_rild);
+    g_test_add_func(TEST_("ho_peer_call_unref"), test_ho_peer_call_unref);
     g_test_add_func(TEST_("ho_to_wifi_reg_ended"), test_ho_to_wifi_reg_ended);
     g_test_add_func(TEST_("ho_to_wifi_off"), test_ho_to_wifi_off);
     g_test_add_func(TEST_("ho_to_wifi_lost_both"),

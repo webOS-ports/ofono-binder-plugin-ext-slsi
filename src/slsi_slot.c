@@ -38,6 +38,7 @@ typedef struct slsi_slot {
     BinderExtIms* ims;
     BinderExtSms* sms;
     BinderExtCall* call;
+    gulong calls_id;
     struct ofono_watch* watch;
     gulong watch_id;
 } SlsiSlot;
@@ -59,6 +60,10 @@ slsi_slot_terminate(
         ofono_watch_unref(self->watch);
         self->watch = NULL;
         self->watch_id = 0;
+    }
+    if (self->call) {
+        binder_ext_call_remove_handler(self->call, self->calls_id);
+        self->calls_id = 0;
     }
     if (self->ims) {
         binder_ext_ims_unref(self->ims);
@@ -85,6 +90,23 @@ slsi_slot_imsi_changed(
 
     if (self->ims) {
         slsi_ims_set_sim_ready(self->ims, watch->imsi != NULL);
+    }
+}
+
+/* The other slots have no radio while this one is in a call */
+static
+void
+slsi_slot_calls_changed(
+    BinderExtCall* call,
+    void* user_data)
+{
+    SlsiSlot* self = THIS(user_data);
+
+    if (self->ims) {
+        const BinderExtCallInfo* const* calls =
+            binder_ext_call_get_calls(call);
+
+        slsi_ims_set_in_call(self->ims, calls && calls[0]);
     }
 }
 
@@ -184,6 +206,8 @@ slsi_slot_new(
     self->ims = slsi_ims_new(ext, radio->slot_index, &config, prefix);
     self->sms = slsi_ims_sms_new(ext, radio->slot_index, prefix);
     self->call = slsi_ims_call_new(ext, radio->slot_index, prefix);
+    self->calls_id = binder_ext_call_add_calls_changed_handler(self->call,
+        slsi_slot_calls_changed, self);
     if (radio->modem) {
         self->watch = ofono_watch_new(radio->modem);
         self->watch_id = ofono_watch_add_imsi_changed_handler(self->watch,

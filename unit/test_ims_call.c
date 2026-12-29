@@ -1513,6 +1513,39 @@ test_conf_init(
     t->changed = t->disconnects = t->completed = t->destroyed = 0;
 }
 
+/* A USSD session over IMS has a status like a call's: it's no call */
+static
+void
+test_ussd_status(
+    void)
+{
+    Test t;
+    GBytes* b = test_status(5, SLSI_CALL_ACTIVE, 0);
+    gsize len;
+    const guint8* d = g_bytes_get_data(b, &len);
+    guint8* ussd = g_malloc(len);
+
+    memcpy(ussd, d, len);
+    g_assert_cmpuint(ussd[0], == ,SLSI_CALL_TYPE_VOICE);
+    ussd[0] = 16;
+    test_init(&t);
+    test_indicate_data(&t, SLSI_IND_AIMS_CALL_STATUS, ussd, len);
+    g_assert_cmpuint(test_ncalls(&t), == ,0);
+    g_assert_cmpint(t.changed, == ,0);
+
+    /* The same as a voice call's is one */
+    test_indicate_data(&t, SLSI_IND_AIMS_CALL_STATUS, d, len);
+    g_assert_cmpuint(test_ncalls(&t), == ,1);
+
+    /* And its end doesn't take a call with the same id along */
+    ussd[3] = SLSI_CALL_RELEASED;
+    test_indicate_data(&t, SLSI_IND_AIMS_CALL_STATUS, ussd, len);
+    g_assert_cmpuint(test_ncalls(&t), == ,1);
+    g_free(ussd);
+    g_bytes_unref(b);
+    test_cleanup(&t);
+}
+
 /* A conference on hold: its members are still listed as active */
 static
 void
@@ -2534,6 +2567,7 @@ main(
     g_test_add_func(TEST_("conf_released"), test_conf_released);
     g_test_add_func(TEST_("conf_cancel"), test_conf_cancel);
     g_test_add_func(TEST_("conf_gone"), test_conf_gone);
+    g_test_add_func(TEST_("ussd_status"), test_ussd_status);
     g_test_add_func(TEST_("conf_hold"), test_conf_hold);
     g_test_add_func(TEST_("conf_add"), test_conf_add);
     g_test_add_func(TEST_("conf_add_fail"), test_conf_add_fail);

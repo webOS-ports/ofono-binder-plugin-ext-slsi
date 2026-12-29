@@ -32,6 +32,7 @@
 
 /* Call types (DialCallType) */
 #define SLSI_CALL_TYPE_VOICE 1
+#define SLSI_CALL_TYPE_USSD 16      /* a USSD session over IMS */
 
 /* AIMS_DIAL clir */
 #define SLSI_CLIR_DEFAULT 0

@@ -1143,6 +1143,12 @@ slsi_ims_call_status_ind(
     }
     DBG_(self, "AIMS_CALL_STATUS %u: state %u%s", status.call_id,
         status.state, status.mpty ? ", conference" : "");
+    if (status.call_type == SLSI_CALL_TYPE_USSD) {
+        /* Not a call to show, and nothing here could talk to it */
+        DBG_(self, "a USSD session, not a call");
+        slsi_call_status_clear(&status);
+        return;
+    }
     g_object_ref(self);
 
     conf = slsi_ims_call_find_cp(self, status.call_id);

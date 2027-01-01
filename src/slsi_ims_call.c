@@ -38,6 +38,20 @@
  *     an indication when it's done. Whether AIMS_CALL_STATUS comes first
  *     is not known (no trace yet), so either completes the step.
  * Merge: the active call goes on hold, then AIMS_CALL_MANAGE merge.
+ * Conference: the modem makes a call of its own for it and names the
+ *     calls in it in that call's AIMS_CALL_STATUS. Those stay the calls
+ *     oFono knows; the conference's own is kept from it. Held, it's the
+ *     conference's state that says so, its members are still listed as
+ *     active. A merge with a conference there is refused (result 1, and
+ *     the 9a's modem restarted soon after): one more call is held, added
+ *     with AIMS_CONF_CALL_ADD_REMOVE_USER, and the conference resumed
+ *     when the indication says it's in. AIMS_HANGUP for
+ *     one of them fails (status 1, a Pixel 9a and a 6a, 29 Dec 2026):
+ *     one party goes with AIMS_CONF_CALL_ADD_REMOVE_USER, done when its
+ *     indication says so, one at a time; the conference ends with
+ *     AIMS_HANGUP for its own call. oFono asks for each call apart, so
+ *     the hang-ups of one turn of the main loop are taken together: all
+ *     the parties means the conference.
  */
 
 #define DEFAULT_TIMEOUT_MS  (30 * 1000)
@@ -61,13 +75,16 @@ typedef struct slsi_call {
     char* name;
     gboolean local_hangup;
     gboolean was_active;
+    gboolean party;             /* in the modem's conference */
 } SlsiCall;
 
 typedef enum slsi_call_step_type {
     STEP_REQUEST,   /* done when answered */
     STEP_MANAGE,    /* done when the modem says so */
     STEP_DIAL,      /* done when the call is there */
-    STEP_TRANSFER   /* done when the modem says so */
+    STEP_TRANSFER,  /* done when the modem says so */
+    STEP_CONF_ADD,  /* done when the modem says so */
+    STEP_CONF_REMOVE /* done when the modem says so, or the call is gone */
 } SLSI_CALL_STEP_TYPE;
 
 typedef struct slsi_call_step {
@@ -86,6 +103,7 @@ typedef struct slsi_call_op {
     SlsiCallStep* step;     /* under way */
     guint req_id;
     gboolean waiting;       /* answered, waiting for the modem */
+    guint party_id;         /* the conference's party to hang up, or 0 */
     guint timeout_id;
     BinderExtCallResultFunc complete;
     GDestroyNotify destroy;
@@ -98,6 +116,7 @@ enum slsi_ims_call_ext_events {
     EXT_EVENT_RING,
     EXT_EVENT_STATUS,
     EXT_EVENT_MANAGE,
+    EXT_EVENT_CONF_USER,
     EXT_EVENT_SSN,
     EXT_EVENT_RINGBACK,
     EXT_EVENT_SRVCC,
@@ -122,6 +141,9 @@ typedef struct slsi_ims_call {
     char* dial_number;
     gboolean dial_international;
     gint64 csfb_until;          /* dial on CS until then (monotonic) */
+    GSList* party_ops;          /* hang-ups of parties, not begun */
+    guint party_idle_id;
+    SlsiCallOp* removing;       /* the party being removed */
 } SlsiImsCall;
 
 static void slsi_ims_call_iface_init(BinderExtCallInterface* iface);
@@ -155,6 +177,7 @@ static guint slsi_ims_call_signals[SIGNAL_COUNT] = { 0 };
 #define WARN_(self,fmt,args...) GWARN("%s" fmt, (self)->log_prefix, ##args)
 
 static gboolean slsi_ims_call_op_next(SlsiCallOp* op);
+static void slsi_ims_call_party_schedule(SlsiImsCall* self);
 
 /*==========================================================================*
  * Calls
@@ -476,6 +499,12 @@ slsi_ims_call_op_stop(
     if (self->dial == op) {
         self->dial = NULL;
     }
+    self->party_ops = g_slist_remove(self->party_ops, op);
+    if (self->removing == op) {
+        /* The next party's turn */
+        self->removing = NULL;
+        slsi_ims_call_party_schedule(self);
+    }
 }
 
 static
@@ -582,6 +611,8 @@ slsi_ims_call_op_resp(
         break;
     case STEP_DIAL:
     case STEP_TRANSFER:
+    case STEP_CONF_ADD:
+    case STEP_CONF_REMOVE:
         break;
     }
     /* Now the modem has to do it */
@@ -617,6 +648,20 @@ slsi_ims_call_op_next(
     return FALSE;
 }
 
+static
+void
+slsi_ims_call_op_register(
+    SlsiCallOp* op)
+{
+    SlsiImsCall* self = op->self;
+
+    op->id = ++self->last_op_id;
+    if (!op->id) {
+        op->id = ++self->last_op_id;
+    }
+    self->ops = g_slist_append(self->ops, op);
+}
+
 /* Starts it, unless there's nothing to do */
 static
 guint
@@ -634,11 +679,7 @@ slsi_ims_call_op_start(
         slsi_ims_call_op_free(op);
         return 0;
     }
-    op->id = ++self->last_op_id;
-    if (!op->id) {
-        op->id = ++self->last_op_id;
-    }
-    self->ops = g_slist_append(self->ops, op);
+    slsi_ims_call_op_register(op);
     /* Sent from an idle callback: complete is never called from here */
     op->complete = NULL;
     op->destroy = NULL;
@@ -700,6 +741,224 @@ slsi_ims_call_transfer_done(
             }
             return;
         }
+    }
+}
+
+/* The call is in the conference now, or the modem won't */
+static
+void
+slsi_ims_call_conf_add_done(
+    SlsiImsCall* self,
+    gboolean ok)
+{
+    GSList* l;
+
+    for (l = self->ops; l; l = l->next) {
+        SlsiCallOp* op = l->data;
+
+        if (op->waiting && op->step && op->step->type == STEP_CONF_ADD) {
+            if (ok) {
+                slsi_ims_call_op_step_done(op);
+            } else {
+                slsi_ims_call_op_done(op, BINDER_EXT_CALL_RESULT_ERROR);
+            }
+            return;
+        }
+    }
+}
+
+/* The party being removed is out, or the modem won't */
+static
+void
+slsi_ims_call_conf_remove_done(
+    SlsiImsCall* self,
+    gboolean ok)
+{
+    SlsiCallOp* op = self->removing;
+
+    if (op && op->step && op->step->type == STEP_CONF_REMOVE) {
+        if (!ok) {
+            slsi_ims_call_op_done(op, BINDER_EXT_CALL_RESULT_ERROR);
+        } else {
+            if (op->req_id) {
+                /* Gone before the request was answered */
+                const guint id = op->req_id;
+
+                op->req_id = 0;
+                slsi_radio_ext_cancel(self->ext, id);
+            }
+            slsi_ims_call_op_step_done(op);
+        }
+    }
+}
+
+/*==========================================================================*
+ * Conference parties
+ *==========================================================================*/
+
+static
+SlsiCall*
+slsi_ims_call_find_conference(
+    SlsiImsCall* self)
+{
+    guint i;
+
+    for (i = 0; i < self->calls->len; i++) {
+        SlsiCall* call = g_ptr_array_index(self->calls, i);
+
+        if (call->info.flags & BINDER_EXT_CALL_FLAG_MPTY) {
+            return call;
+        }
+    }
+    return NULL;
+}
+
+/* A call that's up and in no conference */
+static
+SlsiCall*
+slsi_ims_call_find_single(
+    SlsiImsCall* self)
+{
+    guint i;
+
+    for (i = 0; i < self->calls->len; i++) {
+        SlsiCall* call = g_ptr_array_index(self->calls, i);
+
+        if (!call->party && !(call->info.flags & BINDER_EXT_CALL_FLAG_MPTY) &&
+            (call->info.state == BINDER_EXT_CALL_STATE_ACTIVE ||
+            call->info.state == BINDER_EXT_CALL_STATE_HOLDING)) {
+            return call;
+        }
+    }
+    return NULL;
+}
+
+static
+gboolean
+slsi_ims_call_party_op_for(
+    SlsiImsCall* self,
+    guint call_id)
+{
+    GSList* l;
+
+    for (l = self->party_ops; l; l = l->next) {
+        const SlsiCallOp* op = l->data;
+
+        if (op->party_id == call_id) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Every party of the conference is to be hung up */
+static
+gboolean
+slsi_ims_call_party_all(
+    SlsiImsCall* self)
+{
+    guint i, parties = 0;
+
+    for (i = 0; i < self->calls->len; i++) {
+        const SlsiCall* call = g_ptr_array_index(self->calls, i);
+
+        if (call->party) {
+            if (!slsi_ims_call_party_op_for(self, call->info.call_id)) {
+                return FALSE;
+            }
+            parties++;
+        }
+    }
+    return parties > 0;
+}
+
+/* The hang-ups of parties that were asked for since the last time */
+static
+void
+slsi_ims_call_party_run(
+    SlsiImsCall* self)
+{
+    g_object_ref(self);
+    while (self->party_ops && !self->removing) {
+        SlsiCallOp* op = self->party_ops->data;
+        SlsiCall* conf = slsi_ims_call_find_conference(self);
+        SlsiCall* call = slsi_ims_call_find_id(self, op->party_id);
+
+        self->party_ops = g_slist_delete_link(self->party_ops,
+            self->party_ops);
+        if (!call) {
+            /* Went by itself meanwhile */
+            slsi_ims_call_op_done(op, BINDER_EXT_CALL_RESULT_OK);
+        } else if (conf && call->party) {
+            /* With this one back in the list for the count */
+            self->party_ops = g_slist_prepend(self->party_ops, op);
+            if (slsi_ims_call_party_all(self)) {
+                GSList* rest = g_slist_delete_link(self->party_ops,
+                    self->party_ops);
+
+                /* The others end with the conference: no more to ask */
+                self->party_ops = NULL;
+                INFO_(self, "ending the conference");
+                conf->local_hangup = TRUE;
+                slsi_ims_call_op_add(op, SLSI_REQ_AIMS_HANGUP,
+                    slsi_call_msg_hangup(conf->cp_id, SLSI_HANGUP_NORMAL));
+                slsi_ims_call_op_next(op);
+                while (rest) {
+                    SlsiCallOp* other = rest->data;
+
+                    rest = g_slist_delete_link(rest, rest);
+                    if (g_slist_find(self->ops, other)) {
+                        slsi_ims_call_op_done(other,
+                            BINDER_EXT_CALL_RESULT_OK);
+                    }
+                }
+            } else {
+                char* number = g_strconcat(
+                    (call->info.toa == BINDER_EXT_TOA_INTERNATIONAL) ?
+                    "+" : "", call->number, NULL);
+
+                self->party_ops = g_slist_delete_link(self->party_ops,
+                    self->party_ops);
+                INFO_(self, "call %u leaves the conference",
+                    call->info.call_id);
+                g_queue_push_tail(&op->steps,
+                    slsi_call_step_new(STEP_CONF_REMOVE,
+                    SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER,
+                    slsi_call_msg_conf_remove(conf->cp_id, call->cp_id,
+                    number)));
+                g_free(number);
+                self->removing = op;
+                slsi_ims_call_op_next(op);
+            }
+        } else {
+            /* The conference is over: a call like any other */
+            slsi_ims_call_op_add(op, SLSI_REQ_AIMS_HANGUP,
+                slsi_call_msg_hangup(call->cp_id, SLSI_HANGUP_NORMAL));
+            slsi_ims_call_op_next(op);
+        }
+    }
+    g_object_unref(self);
+}
+
+static
+gboolean
+slsi_ims_call_party_idle(
+    gpointer user_data)
+{
+    SlsiImsCall* self = THIS(user_data);
+
+    self->party_idle_id = 0;
+    slsi_ims_call_party_run(self);
+    return G_SOURCE_REMOVE;
+}
+
+static
+void
+slsi_ims_call_party_schedule(
+    SlsiImsCall* self)
+{
+    if (self->party_ops && !self->party_idle_id) {
+        self->party_idle_id = g_idle_add(slsi_ims_call_party_idle, self);
     }
 }
 
@@ -875,7 +1134,8 @@ slsi_ims_call_status_ind(
 {
     SlsiImsCall* self = THIS(user_data);
     SlsiCallStatus status;
-    gboolean changed;
+    SlsiCall* conf;
+    gboolean changed, was_conf, conf_local;
 
     if (!slsi_call_msg_parse_status(data, len, &status)) {
         WARN_(self, "bad AIMS_CALL_STATUS, %u bytes", (guint)len);
@@ -883,13 +1143,23 @@ slsi_ims_call_status_ind(
     }
     DBG_(self, "AIMS_CALL_STATUS %u: state %u%s", status.call_id,
         status.state, status.mpty ? ", conference" : "");
+    if (status.call_type == SLSI_CALL_TYPE_USSD) {
+        /* Not a call to show, and nothing here could talk to it */
+        DBG_(self, "a USSD session, not a call");
+        slsi_call_status_clear(&status);
+        return;
+    }
     g_object_ref(self);
 
+    conf = slsi_ims_call_find_cp(self, status.call_id);
+    was_conf = conf && (conf->info.flags & BINDER_EXT_CALL_FLAG_MPTY);
+    conf_local = was_conf && conf->local_hangup;
     changed = slsi_ims_call_update(self, status.call_id, status.state,
         &status, status.mpty);
     if (status.mpty) {
-        SlsiCall* conf = slsi_ims_call_find_cp(self, status.call_id);
         guint i;
+
+        conf = slsi_ims_call_find_cp(self, status.call_id);
 
         /* The plugin doesn't show it; its members are the calls */
         if (conf && !(conf->info.flags & BINDER_EXT_CALL_FLAG_MPTY)) {
@@ -898,12 +1168,62 @@ slsi_ims_call_status_ind(
         }
         for (i = 0; i < status.n_members; i++) {
             const SlsiCallMember* m = status.members + i;
+            guint state = m->state;
 
-            if (slsi_ims_call_update(self, m->call_id, m->state, &status,
+            /*
+             * Held and resumed, it's the conference's state that says so:
+             * its members stay listed as active.
+             */
+            if (state != SLSI_CALL_RELEASED) {
+                switch (slsi_ims_call_state(status.state)) {
+                case BINDER_EXT_CALL_STATE_ACTIVE:
+                case BINDER_EXT_CALL_STATE_HOLDING:
+                    state = status.state;
+                    break;
+                default:
+                    break;
+                }
+            }
+            if (slsi_ims_call_update(self, m->call_id, state, &status,
                 TRUE)) {
                 changed = TRUE;
             }
+            if (conf && m->state != SLSI_CALL_RELEASED) {
+                SlsiCall* party = slsi_ims_call_find_cp(self, m->call_id);
+
+                if (party && party != conf && !party->party) {
+                    party->party = TRUE;
+                    party->info.flags |= BINDER_EXT_CALL_FLAG_MPTY_PARTY;
+                    changed = TRUE;
+                }
+            }
         }
+    }
+    if (was_conf && status.state == SLSI_CALL_RELEASED) {
+        guint i = 0;
+
+        /* Its parties went with it, if the modem hasn't said so already */
+        while (i < self->calls->len) {
+            SlsiCall* party = g_ptr_array_index(self->calls, i);
+
+            if (party->party) {
+                INFO_(self, "call %u ended with the conference",
+                    party->info.call_id);
+                party->local_hangup |= conf_local;
+                slsi_ims_call_remove(self, party,
+                    slsi_ims_call_disconnect_reason(party,
+                    status.end_cause));
+                changed = TRUE;
+                i = 0;
+            } else {
+                i++;
+            }
+        }
+    }
+    /* The party to remove is out, whatever its indication says or not */
+    if (self->removing &&
+        !slsi_ims_call_find_id(self, self->removing->party_id)) {
+        slsi_ims_call_conf_remove_done(self, TRUE);
     }
 
     /* Hold and resume as AIMS_CALL_STATUS says them */
@@ -1012,6 +1332,43 @@ slsi_ims_call_manage_ind(
             ind.result == 0);
     } else {
         WARN_(self, "bad AIMS_CALL_MANAGE, %u bytes", (guint)len);
+    }
+}
+
+static
+void
+slsi_ims_call_conf_user_ind(
+    SlsiRadioExt* ext,
+    int slot,
+    guint msg_id,
+    const guint8* data,
+    gsize len,
+    void* user_data)
+{
+    SlsiImsCall* self = THIS(user_data);
+    SlsiCallManage ind;
+
+    /* The same four bytes, with the operation where the type is */
+    if (slsi_call_msg_parse_manage_ind(data, len, &ind)) {
+        DBG_(self, "AIMS_CONF_CALL_ADD_REMOVE_USER %u for %u: result %u, "
+            "error %u", ind.ss_type, ind.call_id, ind.result, ind.error);
+        if (ind.ss_type == SLSI_CONF_USER_ADD) {
+            if (ind.result != 0) {
+                WARN_(self, "the modem won't add the call: result %u, "
+                    "error %u", ind.result, ind.error);
+            }
+            slsi_ims_call_conf_add_done(self, ind.result == 0);
+        } else if (ind.ss_type == SLSI_CONF_USER_REMOVE && self->removing &&
+            self->removing->waiting) {
+            if (ind.result != 0) {
+                WARN_(self, "the modem keeps the party: result %u, error %u",
+                    ind.result, ind.error);
+            }
+            slsi_ims_call_conf_remove_done(self, ind.result == 0);
+        }
+    } else {
+        WARN_(self, "bad AIMS_CONF_CALL_ADD_REMOVE_USER, %u bytes",
+            (guint)len);
     }
 }
 
@@ -1402,9 +1759,30 @@ slsi_ims_call_conference(
         BINDER_EXT_CALL_STATE_ACTIVE);
     const SlsiCall* held = slsi_ims_call_find_target(self,
         BINDER_EXT_CALL_STATE_HOLDING);
+    const SlsiCall* conf = slsi_ims_call_find_conference(self);
+    const SlsiCall* single = conf ? slsi_ims_call_find_single(self) : NULL;
     SlsiCallOp* op = slsi_ims_call_op_new(self, "conference");
 
-    if (held && (active || self->calls->len > 1)) {
+    if (single) {
+        /*
+         * There's a conference already, and the modem refuses a merge
+         * then. As Shannon's service does it: hold what's active, add the
+         * call, and resume the conference.
+         */
+        char* number = g_strconcat(
+            (single->info.toa == BINDER_EXT_TOA_INTERNATIONAL) ? "+" : "",
+            single->number, NULL);
+
+        if (active) {
+            slsi_ims_call_op_add_manage(op, SLSI_SS_HOLD, active->cp_id);
+        }
+        INFO_(self, "call %u joins the conference", single->info.call_id);
+        g_queue_push_tail(&op->steps, slsi_call_step_new(STEP_CONF_ADD,
+            SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER,
+            slsi_call_msg_conf_add(conf->cp_id, single->cp_id, number)));
+        slsi_ims_call_op_add_manage(op, SLSI_SS_RESUME, conf->cp_id);
+        g_free(number);
+    } else if (held && (active || self->calls->len > 1)) {
         /* Shannon's service holds the active one first */
         if (active) {
             slsi_ims_call_op_add_manage(op, SLSI_SS_HOLD, active->cp_id);
@@ -1485,6 +1863,19 @@ slsi_ims_call_hangup(
     SlsiCall* call = slsi_ims_call_find_id(self, call_id);
     SlsiCallOp* op = slsi_ims_call_op_new(self, "hangup");
 
+    if (call && call->party && slsi_ims_call_find_conference(self) &&
+        slsi_radio_ext_is_connected(self->ext)) {
+        /* Which request it takes depends on what else is hung up now */
+        call->local_hangup = TRUE;
+        op->party_id = call_id;
+        op->complete = complete;
+        op->destroy = destroy;
+        op->user_data = user_data;
+        slsi_ims_call_op_register(op);
+        self->party_ops = g_slist_append(self->party_ops, op);
+        slsi_ims_call_party_schedule(self);
+        return op->id;
+    }
     if (call) {
         guint why;
 
@@ -1665,6 +2056,10 @@ slsi_ims_call_new(
     self->ext_id[EXT_EVENT_MANAGE] =
         slsi_radio_ext_add_indication_handler(e, slot,
             SLSI_IND_AIMS_CALL_MANAGE, slsi_ims_call_manage_ind, self);
+    self->ext_id[EXT_EVENT_CONF_USER] =
+        slsi_radio_ext_add_indication_handler(e, slot,
+            SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+            slsi_ims_call_conf_user_ind, self);
     self->ext_id[EXT_EVENT_SSN] =
         slsi_radio_ext_add_indication_handler(e, slot,
             SLSI_IND_SUPP_SVC_NOTIFICATION, slsi_ims_call_ssn_ind, self);
@@ -1714,12 +2109,17 @@ slsi_ims_call_finalize(
     SlsiImsCall* self = THIS(object);
 
     slsi_radio_ext_remove_all_handlers(self->ext, self->ext_id);
+    /* Nothing more is begun */
+    g_slist_free(self->party_ops);
+    self->party_ops = NULL;
+    self->removing = NULL;
     while (self->ops) {
         SlsiCallOp* op = self->ops->data;
 
         self->ops = g_slist_delete_link(self->ops, self->ops);
         slsi_ims_call_op_free(op);
     }
+    gutil_source_clear(&self->party_idle_id);
     g_ptr_array_free(self->calls, TRUE);
     g_ptr_array_free(self->list, TRUE);
     slsi_radio_ext_unref(self->ext);

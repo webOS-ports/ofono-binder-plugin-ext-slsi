@@ -23,6 +23,8 @@
 #include <binder_ext_sms.h>
 #include <binder_ext_slot_impl.h>
 
+#include <ofono/dbus.h>
+#include <ofono/gdbus.h>
 #include <ofono/watch.h>
 
 #include <gutil_log.h>
@@ -38,6 +40,11 @@ typedef struct slsi_slot {
     BinderExtIms* ims;
     BinderExtSms* sms;
     BinderExtCall* call;
+    gulong calls_id;
+    gboolean ims_calls;
+    GHashTable* ofono_calls;    /* paths of oFono's calls on our modem */
+    guint call_added_id;
+    guint call_removed_id;
     struct ofono_watch* watch;
     gulong watch_id;
 } SlsiSlot;
@@ -59,6 +66,23 @@ slsi_slot_terminate(
         ofono_watch_unref(self->watch);
         self->watch = NULL;
         self->watch_id = 0;
+    }
+    if (self->call) {
+        binder_ext_call_remove_handler(self->call, self->calls_id);
+        self->calls_id = 0;
+    }
+    if (self->call_added_id || self->call_removed_id) {
+        DBusConnection* dbus = ofono_dbus_get_connection();
+
+        if (dbus) {
+            g_dbus_remove_watch(dbus, self->call_added_id);
+            g_dbus_remove_watch(dbus, self->call_removed_id);
+        }
+        self->call_added_id = self->call_removed_id = 0;
+    }
+    if (self->ofono_calls) {
+        g_hash_table_destroy(self->ofono_calls);
+        self->ofono_calls = NULL;
     }
     if (self->ims) {
         binder_ext_ims_unref(self->ims);
@@ -86,6 +110,65 @@ slsi_slot_imsi_changed(
     if (self->ims) {
         slsi_ims_set_sim_ready(self->ims, watch->imsi != NULL);
     }
+}
+
+/*
+ * The other slots have no radio while this one is in a call: an IMS call
+ * of ours, or one that rild has on the circuit switched side, which only
+ * oFono's own call list tells us of (a Lyca SIM on EDGE took a call, and
+ * the LTE slot beside it started a handover to Wi-Fi, 29 Dec 2026).
+ */
+static
+void
+slsi_slot_update_in_call(
+    SlsiSlot* self)
+{
+    if (self->ims) {
+        slsi_ims_set_in_call(self->ims, self->ims_calls ||
+            (self->ofono_calls && g_hash_table_size(self->ofono_calls)));
+    }
+}
+
+static
+void
+slsi_slot_calls_changed(
+    BinderExtCall* call,
+    void* user_data)
+{
+    SlsiSlot* self = THIS(user_data);
+    const BinderExtCallInfo* const* calls = binder_ext_call_get_calls(call);
+
+    self->ims_calls = calls && calls[0];
+    slsi_slot_update_in_call(self);
+}
+
+/* org.ofono.VoiceCallManager's CallAdded and CallRemoved, ofonod's own */
+static
+gboolean
+slsi_slot_ofono_call(
+    DBusConnection* dbus,
+    DBusMessage* msg,
+    void* user_data)
+{
+    SlsiSlot* self = THIS(user_data);
+    DBusMessageIter it;
+
+    if (self->ofono_calls && dbus_message_iter_init(msg, &it) &&
+        dbus_message_iter_get_arg_type(&it) == DBUS_TYPE_OBJECT_PATH) {
+        const char* path = NULL;
+
+        dbus_message_iter_get_basic(&it, &path);
+        if (path) {
+            if (dbus_message_is_signal(msg, OFONO_VOICECALL_MANAGER_INTERFACE,
+                "CallAdded")) {
+                g_hash_table_add(self->ofono_calls, g_strdup(path));
+            } else {
+                g_hash_table_remove(self->ofono_calls, path);
+            }
+            slsi_slot_update_in_call(self);
+        }
+    }
+    return TRUE;
 }
 
 static
@@ -165,6 +248,7 @@ slsi_slot_new(
     vowifi = slsi_slot_param(params, "vowifi");
     if (!vowifi || g_ascii_strcasecmp(vowifi, "off")) {
         config.vowifi_dir = SLSI_SLOT_VOWIFI_DIR;
+        config.vowifi_modem = radio->modem;
         config.vowifi_wifi_preferred = vowifi &&
             !g_ascii_strcasecmp(vowifi, "preferred");
     }
@@ -184,7 +268,23 @@ slsi_slot_new(
     self->ims = slsi_ims_new(ext, radio->slot_index, &config, prefix);
     self->sms = slsi_ims_sms_new(ext, radio->slot_index, prefix);
     self->call = slsi_ims_call_new(ext, radio->slot_index, prefix);
+    self->calls_id = binder_ext_call_add_calls_changed_handler(self->call,
+        slsi_slot_calls_changed, self);
     if (radio->modem) {
+        DBusConnection* dbus = ofono_dbus_get_connection();
+
+        if (dbus) {
+            self->ofono_calls = g_hash_table_new_full(g_str_hash,
+                g_str_equal, g_free, NULL);
+            self->call_added_id = g_dbus_add_signal_watch(dbus,
+                OFONO_SERVICE, radio->modem,
+                OFONO_VOICECALL_MANAGER_INTERFACE, "CallAdded",
+                slsi_slot_ofono_call, self, NULL);
+            self->call_removed_id = g_dbus_add_signal_watch(dbus,
+                OFONO_SERVICE, radio->modem,
+                OFONO_VOICECALL_MANAGER_INTERFACE, "CallRemoved",
+                slsi_slot_ofono_call, self, NULL);
+        }
         self->watch = ofono_watch_new(radio->modem);
         self->watch_id = ofono_watch_add_imsi_changed_handler(self->watch,
             slsi_slot_imsi_changed, self);

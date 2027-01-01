@@ -826,6 +826,85 @@ test_report(
     test_cleanup(&t);
 }
 
+/* What came in before rild or the modem went isn't acked afterwards */
+static
+void
+test_forget(
+    void)
+{
+    static const guint8 deliver[] = {
+        0x00, 0x04, 0x0b, 0x91, 0x13, 0x56, 0x13, 0x13, 0x13, 0xf3, 0x00,
+        0x00, 0x62, 0x21, 0x40, 0x71, 0x01, 0x22, 0x80, 0x02, 0xc8, 0x34
+    };
+    static const guint8 report[] = {
+        0x00, 0x06, 0x2a, 0x0b, 0x91, 0x13, 0x56, 0x13, 0x13, 0x13, 0xf3,
+        0x62, 0x21, 0x40, 0x71, 0x01, 0x22, 0x80,
+        0x62, 0x21, 0x40, 0x71, 0x01, 0x32, 0x80, 0x00
+    };
+    static const guint8 unavailable[] = { 1, 0, 0, 0 };
+    static const guint8 on[] = { 10, 0, 0, 0 };
+    Test t;
+    gulong id, id2;
+
+    test_init(&t);
+    id = binder_ext_sms_add_incoming_handler(t.sms, test_incoming_cb, &t);
+    id2 = binder_ext_sms_add_report_handler(t.sms, test_report_cb, &t);
+
+    /* Nothing to forget; and it's the going that forgets */
+    test_transport_set_connected(t.tt, FALSE);
+    test_indicate(&t, 0, SLSI_IND_AIMS_NEW_SMS, 3, deliver, sizeof(deliver));
+    test_transport_set_connected(t.tt, TRUE);
+    test_transport_clear(t.tt);
+    binder_ext_sms_ack_incoming(t.sms, TRUE);
+    test_ack_payload(&t, 1, 3, 0);
+    test_transport_clear(t.tt);
+    t.incoming = 0;
+
+    /* rild goes with one of each unacked */
+    test_indicate(&t, 0, SLSI_IND_AIMS_NEW_SMS, 5, deliver, sizeof(deliver));
+    test_indicate(&t, 0, SLSI_IND_AIMS_NEW_SMS_STATUS_REPORT, 4, report,
+        sizeof(report));
+    g_assert_cmpint(t.incoming, == ,1);
+    g_assert_cmpint(t.reports, == ,1);
+    test_transport_set_connected(t.tt, FALSE);
+    test_transport_set_connected(t.tt, TRUE);
+    test_transport_clear(t.tt);
+    binder_ext_sms_ack_report(t.sms, 0x2a, TRUE);
+    g_assert_cmpuint(t.tt->frames->len, == ,0);
+    test_indicate(&t, 0, SLSI_IND_AIMS_NEW_SMS, 7, deliver, sizeof(deliver));
+    binder_ext_sms_ack_incoming(t.sms, TRUE);
+    test_ack_payload(&t, 1, 7, 0);
+    test_transport_clear(t.tt);
+    binder_ext_sms_ack_incoming(t.sms, TRUE);
+    g_assert_cmpuint(t.tt->frames->len, == ,0);
+
+    /* The modem resets; other radio states are nothing */
+    test_indicate(&t, 0, SLSI_IND_AIMS_NEW_SMS, 8, deliver, sizeof(deliver));
+    test_transport_indicate(t.tt, 0, SLSI_IND_RADIO_STATE_CHANGED, on,
+        sizeof(on));
+    test_transport_indicate(t.tt, 0, SLSI_IND_RADIO_STATE_CHANGED,
+        unavailable, 3);
+    test_transport_indicate(t.tt, 1, SLSI_IND_RADIO_STATE_CHANGED,
+        unavailable, sizeof(unavailable));
+    binder_ext_sms_ack_incoming(t.sms, TRUE);
+    test_ack_payload(&t, 1, 8, 0);
+    test_indicate(&t, 0, SLSI_IND_AIMS_NEW_SMS, 8, deliver, sizeof(deliver));
+    test_indicate(&t, 0, SLSI_IND_AIMS_NEW_SMS_STATUS_REPORT, 6, report,
+        sizeof(report));
+    test_transport_indicate(t.tt, 0, SLSI_IND_RADIO_STATE_CHANGED,
+        unavailable, sizeof(unavailable));
+    test_transport_clear(t.tt);
+    binder_ext_sms_ack_report(t.sms, 0x2a, TRUE);
+    g_assert_cmpuint(t.tt->frames->len, == ,0);
+    test_indicate(&t, 0, SLSI_IND_AIMS_NEW_SMS, 9, deliver, sizeof(deliver));
+    binder_ext_sms_ack_incoming(t.sms, TRUE);
+    test_ack_payload(&t, 1, 9, 0);
+
+    binder_ext_sms_remove_handler(t.sms, id);
+    binder_ext_sms_remove_handler(t.sms, id2);
+    test_cleanup(&t);
+}
+
 #define TEST_(name) "/ims_sms/" name
 
 int
@@ -851,5 +930,6 @@ main(
     g_test_add_func(TEST_("unref_in_complete"), test_unref_in_complete);
     g_test_add_func(TEST_("incoming"), test_incoming);
     g_test_add_func(TEST_("report"), test_report);
+    g_test_add_func(TEST_("forget"), test_forget);
     return g_test_run();
 }

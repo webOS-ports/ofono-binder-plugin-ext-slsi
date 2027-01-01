@@ -97,6 +97,9 @@ typedef struct slsi_ims_config {
      * while IMS goes over LTE. NULL: no VoWiFi.
      */
     const char* vowifi_dir;
+    /* Our modem's path in oFono: luneos-vowifi's modem file there names
+     * the one whose SIM the tunnel is for. NULL: the tunnel is ours. */
+    const char* vowifi_modem;
     /* Hand IMS over to Wi-Fi whenever the tunnel can come up; otherwise
      * (the default, T-Mobile US's) Wi-Fi only without VoPS on LTE */
     gboolean vowifi_wifi_preferred;
@@ -176,6 +179,11 @@ typedef struct slsi_support_service {
     guint reg_state;
 } SlsiSupportService;
 
+/* IMS_THROTTLED_TIME: how long the network keeps a data call from coming
+ * up again; SLSI_APN_TYPE_IMS in apn_types for the IMS one */
+#define SLSI_APN_TYPE_IMS 0x40
+gboolean slsi_ims_msg_parse_throttled_ind(const guint8* data, gsize len,
+    guint64* ms, guint* apn_types, guint* cid);
 gboolean slsi_ims_msg_parse_support_service_ind(const guint8* data,
     gsize len, SlsiSupportService* out);
 gboolean slsi_ims_msg_parse_support_service_resp(SLSI_PROTOCOL protocol,

@@ -39,6 +39,18 @@ void slsi_ims_set_sim_ready(BinderExtIms* ims, gboolean ready);
 /* Reads the VoWiFi tunnel's ims.env again (the file monitor does it) */
 void slsi_ims_vowifi_reload(BinderExtIms* ims);
 
+/*
+ * Whether this slot has a call. While it has, and for a moment after, the
+ * other slots of the same rild start no handover to Wi-Fi: with one radio
+ * for all of them they have no voice over PS then, whatever LTE is like.
+ */
+void slsi_ims_set_in_call(BinderExtIms* ims, gboolean in_call);
+
+/* How long after another slot's call no handover to Wi-Fi starts. For
+ * tests. */
+void slsi_ims_set_peer_call_timeout(BinderExtIms* ims, guint ms);
+void slsi_ims_set_peer_wait(BinderExtIms* ims, guint ms);
+
 /* How long a handover may take, and the wait after a failed one. For
  * tests. */
 void slsi_ims_set_handover_timeouts(BinderExtIms* ims, guint ho_ms,

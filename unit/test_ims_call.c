@@ -259,7 +259,7 @@ test_msg_requests(
     static const guint8 answer[] = { 1, 0, 1, 0, 0, 0 };
     static const guint8 hangup[] = { 7, 1, 2 };
     static const guint8 manage[] = { 6, 255 };
-    static const guint8 dtmf[] = { 3, 2, '#' };
+    static const guint8 dtmf[] = { 3, 0, '#' };
     static const guint8 frame[] = { 0, 2, 0x88, 0x77, 0x66, 0x55, 0x44,
         0x33, 0x22, 0x11 };
     static const guint8 media[] = { 9, 1 };
@@ -1463,6 +1463,674 @@ test_conference(
     test_cleanup(&t);
 }
 
+/*==========================================================================*
+ * Hanging up in a conference
+ *==========================================================================*/
+
+static const TestMember test_conf_two[] = {
+    { 5, SLSI_CALL_ACTIVE, "tel:1" },
+    { 6, SLSI_CALL_ACTIVE, "tel:2" }
+};
+
+static const TestMember test_conf_three[] = {
+    { 5, SLSI_CALL_ACTIVE, "tel:1" },
+    { 6, SLSI_CALL_ACTIVE, "tel:2" },
+    { 7, SLSI_CALL_ACTIVE, "tel:+3" }
+};
+
+/* AIMS_CONF_CALL_ADD_REMOVE_USER: result, the conference, error, remove */
+static const guint8 test_conf_removed[] = { 0, 9, 0, 1 };
+static const guint8 test_conf_kept[] = { 1, 9, 3, 1 };
+static const guint8 test_conf_added[] = { 0, 9, 0, 0 };
+
+/* Calls 1 (the modem's 5) and 2 (6), with 3 (7) if three, in the modem's
+ * conference 9, which gets the id after theirs */
+static
+void
+test_conf_init(
+    Test* t,
+    gboolean three)
+{
+    test_init(t);
+    test_active_mo(t, 5);
+    test_indicate(t, SLSI_IND_AIMS_CALL_RING, test_ring(6, "tel:2"));
+    test_indicate(t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(6, SLSI_CALL_ACTIVE, 0));
+    if (three) {
+        test_indicate(t, SLSI_IND_AIMS_CALL_RING, test_ring(7, "tel:+3"));
+        test_indicate(t, SLSI_IND_AIMS_CALL_STATUS,
+            test_status(7, SLSI_CALL_ACTIVE, 0));
+    }
+    test_indicate(t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_ACTIVE, 0, three ? test_conf_three : test_conf_two,
+        three ? 3 : 2, "", 0, FALSE));
+    g_assert_cmpuint(test_ncalls(t), == ,three ? 4 : 3);
+    g_assert(test_call(t, three ? 4 : 3)->flags & BINDER_EXT_CALL_FLAG_MPTY);
+    g_assert(test_call(t, 1)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY);
+    g_assert(test_call(t, 2)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY);
+    g_assert(!(test_call(t, 1)->flags & BINDER_EXT_CALL_FLAG_MPTY));
+    test_transport_clear(t->tt);
+    t->changed = t->disconnects = t->completed = t->destroyed = 0;
+}
+
+/* A USSD session over IMS has a status like a call's: it's no call */
+static
+void
+test_ussd_status(
+    void)
+{
+    Test t;
+    GBytes* b = test_status(5, SLSI_CALL_ACTIVE, 0);
+    gsize len;
+    const guint8* d = g_bytes_get_data(b, &len);
+    guint8* ussd = g_malloc(len);
+
+    memcpy(ussd, d, len);
+    g_assert_cmpuint(ussd[0], == ,SLSI_CALL_TYPE_VOICE);
+    ussd[0] = 16;
+    test_init(&t);
+    test_indicate_data(&t, SLSI_IND_AIMS_CALL_STATUS, ussd, len);
+    g_assert_cmpuint(test_ncalls(&t), == ,0);
+    g_assert_cmpint(t.changed, == ,0);
+
+    /* The same as a voice call's is one */
+    test_indicate_data(&t, SLSI_IND_AIMS_CALL_STATUS, d, len);
+    g_assert_cmpuint(test_ncalls(&t), == ,1);
+
+    /* And its end doesn't take a call with the same id along */
+    ussd[3] = SLSI_CALL_RELEASED;
+    test_indicate_data(&t, SLSI_IND_AIMS_CALL_STATUS, ussd, len);
+    g_assert_cmpuint(test_ncalls(&t), == ,1);
+    g_free(ussd);
+    g_bytes_unref(b);
+    test_cleanup(&t);
+}
+
+/* A conference on hold: its members are still listed as active */
+static
+void
+test_conf_hold(
+    void)
+{
+    Test t;
+
+    test_conf_init(&t, FALSE);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_HOLDING, 0, test_conf_two, 2, "", 0, FALSE));
+    g_assert_cmpint(test_call(&t, 1)->state, == ,
+        BINDER_EXT_CALL_STATE_HOLDING);
+    g_assert_cmpint(test_call(&t, 2)->state, == ,
+        BINDER_EXT_CALL_STATE_HOLDING);
+    g_assert_cmpint(test_call(&t, 3)->state, == ,
+        BINDER_EXT_CALL_STATE_HOLDING);
+    g_assert_cmpint(t.changed, == ,1);
+    g_assert(test_call(&t, 1)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY);
+
+    /* The same again changes nothing */
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_HOLDING, 0, test_conf_two, 2, "", 0, FALSE));
+    g_assert_cmpint(t.changed, == ,1);
+
+    /* And back */
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_ACTIVE, 0, test_conf_two, 2, "", 0, FALSE));
+    g_assert_cmpint(test_call(&t, 1)->state, == ,
+        BINDER_EXT_CALL_STATE_ACTIVE);
+    g_assert_cmpint(test_call(&t, 2)->state, == ,
+        BINDER_EXT_CALL_STATE_ACTIVE);
+    g_assert_cmpint(t.changed, == ,2);
+    g_assert_cmpuint(test_ncalls(&t), == ,3);
+    test_cleanup(&t);
+}
+
+/* The conference 9 on hold and a call of its own, 4 (the modem's 7) */
+static
+void
+test_conf_single(
+    Test* t,
+    guint conf_state,
+    guint single_state)
+{
+    test_conf_init(t, FALSE);
+    test_indicate(t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_HOLDING, 0, test_conf_two, 2, "", 0, FALSE));
+    test_indicate(t, SLSI_IND_AIMS_CALL_RING, test_ring(7, "tel:+3"));
+    test_indicate(t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(7, single_state, 0));
+    if (conf_state != SLSI_CALL_HOLDING) {
+        test_indicate(t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+            conf_state, 0, test_conf_two, 2, "", 0, FALSE));
+    }
+    g_assert_cmpuint(test_ncalls(t), == ,4);
+    g_assert(!(test_call(t, 4)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY));
+    test_transport_clear(t->tt);
+    t->changed = t->disconnects = t->completed = t->destroyed = 0;
+}
+
+/* A third call joins the conference there is: no merge, it's added */
+static
+void
+test_conf_add(
+    void)
+{
+    static const guint8 hold[] = { 1, 7 };
+    static const guint8 resume[] = { 2, 9 };
+    Test t;
+    gsize len;
+    const guint8* d;
+
+    test_conf_single(&t, SLSI_CALL_HOLDING, SLSI_CALL_ACTIVE);
+    g_assert(binder_ext_call_conference(t.call,
+        BINDER_EXT_CALL_CONFERENCE_FLAGS_NONE, test_complete, test_destroy,
+        &t));
+    g_assert_cmpuint(t.tt->frames->len, == ,1);
+    d = test_sent(&t, SLSI_REQ_AIMS_CALL_MANAGE, &len);
+    g_assert(!memcmp(d, hold, 2));
+    test_respond(&t, SLSI_REQ_AIMS_CALL_MANAGE, 0, NULL, 0);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(7, SLSI_CALL_HELD_BY_MO, 0));
+
+    d = test_sent(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, &len);
+    g_assert_cmpuint(len, == ,522);
+    g_assert_cmpuint(d[0], == ,0);      /* add */
+    g_assert_cmpuint(d[1], == ,9);
+    g_assert_cmpuint(d[4], == ,2);
+    g_assert_cmpuint(d[8], == ,7);
+    g_assert(!memcmp(d + 9, "+3", 3));
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    test_transport_clear(t.tt);
+    g_assert_cmpuint(t.tt->frames->len, == ,0);
+    g_assert_cmpint(t.completed, == ,0);
+
+    /* A removal's indication isn't this one's */
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_removed, sizeof(test_conf_removed));
+    g_assert_cmpuint(t.tt->frames->len, == ,0);
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_added, sizeof(test_conf_added));
+
+    /* In: the conference comes back */
+    d = test_sent(&t, SLSI_REQ_AIMS_CALL_MANAGE, &len);
+    g_assert(!memcmp(d, resume, 2));
+    test_respond(&t, SLSI_REQ_AIMS_CALL_MANAGE, 0, NULL, 0);
+    g_assert_cmpint(t.completed, == ,0);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_ACTIVE, 0, test_conf_three, 3, "", 0, FALSE));
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_OK);
+    g_assert_cmpuint(test_ncalls(&t), == ,4);
+    g_assert_cmpint(test_call(&t, 1)->state, == ,
+        BINDER_EXT_CALL_STATE_ACTIVE);
+    g_assert_cmpint(test_call(&t, 4)->state, == ,
+        BINDER_EXT_CALL_STATE_ACTIVE);
+    g_assert(test_call(&t, 4)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY);
+
+    /* A late one more has no one to tell */
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_added, sizeof(test_conf_added));
+    g_assert_cmpint(t.completed, == ,1);
+    test_cleanup(&t);
+}
+
+/* The modem won't add it; and what's held first */
+static
+void
+test_conf_add_fail(
+    void)
+{
+    static const guint8 hold_conf[] = { 1, 9 };
+    static const guint8 not_added[] = { 1, 9, 3, 0 };
+    Test t;
+    gsize len;
+    const guint8* d;
+
+    /* The conference active, the call held: the conference is held */
+    test_conf_single(&t, SLSI_CALL_ACTIVE, SLSI_CALL_HELD_BY_MO);
+    g_assert(binder_ext_call_conference(t.call,
+        BINDER_EXT_CALL_CONFERENCE_FLAGS_NONE, test_complete, test_destroy,
+        &t));
+    d = test_sent(&t, SLSI_REQ_AIMS_CALL_MANAGE, &len);
+    g_assert(!memcmp(d, hold_conf, 2));
+    test_respond(&t, SLSI_REQ_AIMS_CALL_MANAGE, 0, NULL, 0);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS, test_status_full(9,
+        SLSI_CALL_HOLDING, 0, test_conf_two, 2, "", 0, FALSE));
+    d = test_sent(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, &len);
+    g_assert_cmpuint(d[0], == ,0);
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    test_transport_clear(t.tt);
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        not_added, sizeof(not_added));
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
+    g_assert_cmpuint(t.tt->frames->len, == ,0);
+    g_assert(!(test_call(&t, 4)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY));
+    test_cleanup(&t);
+
+    /* Both held: nothing to hold first. The request itself refused */
+    test_conf_single(&t, SLSI_CALL_HOLDING, SLSI_CALL_HELD_BY_MO);
+    g_assert(binder_ext_call_conference(t.call,
+        BINDER_EXT_CALL_CONFERENCE_FLAGS_NONE, test_complete, test_destroy,
+        &t));
+    g_assert_cmpuint(t.tt->frames->len, == ,1);
+    g_assert(test_sent(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, &len));
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 1, NULL, 0);
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
+    test_cleanup(&t);
+
+    /* Dropped while the modem is at it */
+    test_conf_single(&t, SLSI_CALL_HOLDING, SLSI_CALL_HELD_BY_MO);
+    g_assert(binder_ext_call_conference(t.call,
+        BINDER_EXT_CALL_CONFERENCE_FLAGS_NONE, test_complete, test_destroy,
+        &t));
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    test_cleanup(&t);
+}
+
+static
+guint
+test_hangup(
+    Test* t,
+    guint call_id)
+{
+    return binder_ext_call_hangup(t->call, call_id,
+        BINDER_EXT_CALL_HANGUP_TERMINATE, BINDER_EXT_CALL_HANGUP_NO_FLAGS,
+        test_complete, test_destroy, t);
+}
+
+/* What was asked for in this turn of the main loop is now begun */
+static
+void
+test_turn(
+    void)
+{
+    while (g_main_context_iteration(NULL, FALSE));
+}
+
+static
+void
+test_msg_conf_remove(
+    void)
+{
+    gsize len;
+    GBytes* b = slsi_call_msg_conf_remove(9, 6, "+15551234");
+    const guint8* d = g_bytes_get_data(b, &len);
+    guint i;
+
+    g_assert_cmpuint(len, == ,522);
+    g_assert_cmpuint(d[0], == ,1);      /* remove */
+    g_assert_cmpuint(d[1], == ,9);
+    g_assert_cmpuint(d[2] | (d[3] << 8), == ,1);
+    g_assert_cmpuint(d[4], == ,9);
+    g_assert_cmpuint(d[5] | d[6] | d[7], == ,0);
+    g_assert_cmpuint(d[8], == ,6);
+    g_assert(!memcmp(d + 9, "+15551234", 9));
+    for (i = 18; i < 522; i++) {
+        g_assert_cmpuint(d[i], == ,0);
+    }
+    g_bytes_unref(b);
+
+    b = slsi_call_msg_conf_remove(1, 2, NULL);
+    d = g_bytes_get_data(b, &len);
+    g_assert_cmpuint(len, == ,522);
+    g_assert_cmpuint(d[4], == ,0);
+    g_assert_cmpuint(d[8], == ,2);
+    g_assert_cmpuint(d[9], == ,0);
+    g_bytes_unref(b);
+
+    b = slsi_call_msg_conf_add(9, 7, "0612");
+    d = g_bytes_get_data(b, &len);
+    g_assert_cmpuint(len, == ,522);
+    g_assert_cmpuint(d[0], == ,0);      /* add */
+    g_assert_cmpuint(d[1], == ,9);
+    g_assert_cmpuint(d[4], == ,4);
+    g_assert_cmpuint(d[8], == ,7);
+    g_assert(!memcmp(d + 9, "0612", 5));
+    g_bytes_unref(b);
+}
+
+/* One party of two is hung up: it leaves, the conference stays */
+static
+void
+test_conf_remove(
+    void)
+{
+    static const TestMember left[] = {
+        { 5, SLSI_CALL_ACTIVE, "tel:1" },
+        { 6, SLSI_CALL_RELEASED, "tel:2" }
+    };
+    Test t;
+    gsize len;
+    const guint8* d;
+
+    test_conf_init(&t, FALSE);
+    g_assert(test_hangup(&t, 2));
+    /* Not before the turn is over: more may be hung up */
+    g_assert(!test_transport_find(t.tt,
+        SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER));
+    test_turn();
+    g_assert(!test_transport_find(t.tt, SLSI_REQ_AIMS_HANGUP));
+    d = test_sent(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, &len);
+    g_assert_cmpuint(len, == ,522);
+    g_assert_cmpuint(d[0], == ,1);
+    g_assert_cmpuint(d[1], == ,9);
+    g_assert_cmpuint(d[2], == ,1);
+    g_assert_cmpuint(d[4], == ,1);
+    g_assert_cmpuint(d[8], == ,6);
+    g_assert_cmpuint(d[9], == ,'2');
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    g_assert_cmpint(t.completed, == ,0);
+    /* Someone added isn't it */
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_added, sizeof(test_conf_added));
+    g_assert_cmpint(t.completed, == ,0);
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_removed, 2);  /* too short */
+    g_assert_cmpint(t.completed, == ,0);
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_removed, sizeof(test_conf_removed));
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_OK);
+    g_assert_cmpint(t.destroyed, == ,1);
+    /* One more does nothing */
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_removed, sizeof(test_conf_removed));
+    g_assert_cmpint(t.completed, == ,1);
+
+    /* The modem lets it go: we hung it up */
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status_full(9, SLSI_CALL_ACTIVE, 0, left, 2, "", 0, FALSE));
+    g_assert_cmpint(t.disconnects, == ,1);
+    g_assert_cmpuint(t.disconnect_id, == ,2);
+    g_assert_cmpint(t.disconnect_reason, == ,BINDER_EXT_CALL_DISCONNECT_LOCAL);
+    g_assert_cmpuint(test_ncalls(&t), == ,2);
+
+    /* The one that is left is all of the conference: that ends it */
+    test_transport_clear(t.tt);
+    g_assert(test_hangup(&t, 1));
+    test_turn();
+    g_assert(!test_transport_find(t.tt,
+        SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER));
+    d = test_sent(&t, SLSI_REQ_AIMS_HANGUP, &len);
+    g_assert_cmpuint(d[0], == ,9);
+    test_respond(&t, SLSI_REQ_AIMS_HANGUP, 0, NULL, 0);
+    g_assert_cmpint(t.completed, == ,2);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_OK);
+    test_cleanup(&t);
+}
+
+/* The modem won't, doesn't answer, or the call goes before it says */
+static
+void
+test_conf_remove_fail(
+    void)
+{
+    static const TestMember left[] = {
+        { 5, SLSI_CALL_RELEASED, "tel:1" },
+        { 6, SLSI_CALL_ACTIVE, "tel:2" }
+    };
+    Test t;
+
+    test_conf_init(&t, FALSE);
+    slsi_ims_call_set_timeout(t.call, 20);
+
+    /* The indication says no */
+    g_assert(test_hangup(&t, 1));
+    test_turn();
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_kept, sizeof(test_conf_kept));
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
+    g_assert_cmpuint(test_ncalls(&t), == ,3);
+
+    /* The request fails */
+    test_transport_clear(t.tt);
+    g_assert(test_hangup(&t, 1));
+    test_turn();
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 1, NULL, 0);
+    g_assert_cmpint(t.completed, == ,2);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
+
+    /* Nothing comes after the answer */
+    test_transport_clear(t.tt);
+    g_assert(test_hangup(&t, 1));
+    test_turn();
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    while (t.completed < 3) {
+        g_main_context_iteration(NULL, TRUE);
+    }
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
+
+    /* The call is gone before the request is answered: done */
+    test_transport_clear(t.tt);
+    g_assert(test_hangup(&t, 1));
+    test_turn();
+    g_assert(test_transport_find(t.tt,
+        SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER));
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status_full(9, SLSI_CALL_ACTIVE, 0, left, 2, "", 0, FALSE));
+    g_assert_cmpint(t.completed, == ,4);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_OK);
+    g_assert_cmpint(t.disconnect_reason, == ,BINDER_EXT_CALL_DISCONNECT_LOCAL);
+    g_assert_cmpuint(test_ncalls(&t), == ,2);
+    /* The answer that comes after all has no one to tell */
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 1, NULL, 0);
+    g_assert_cmpint(t.completed, == ,4);
+    test_cleanup(&t);
+    g_assert_cmpint(t.destroyed, == ,4);
+}
+
+/* Every party hung up in one turn, as oFono's HangupAll does: the
+ * conference ends, with one request */
+static
+void
+test_conf_hangup_all(
+    void)
+{
+    Test t;
+    gsize len;
+    const guint8* d;
+
+    test_conf_init(&t, FALSE);
+    g_assert(test_hangup(&t, 1));
+    g_assert(test_hangup(&t, 2));
+    g_assert(!test_transport_find(t.tt, SLSI_REQ_AIMS_HANGUP));
+    test_turn();
+    g_assert(!test_transport_find(t.tt,
+        SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER));
+    g_assert_cmpuint(test_transport_count(t.tt, SLSI_REQ_AIMS_HANGUP), == ,1);
+    d = test_sent(&t, SLSI_REQ_AIMS_HANGUP, &len);
+    g_assert_cmpuint(len, == ,3);
+    g_assert_cmpuint(d[0], == ,9);
+    g_assert_cmpuint(d[1], == ,1);
+    g_assert_cmpuint(d[2], == ,0);
+    /* The second one has nothing more to wait for */
+    g_assert_cmpint(t.completed, == ,1);
+    test_respond(&t, SLSI_REQ_AIMS_HANGUP, 0, NULL, 0);
+    g_assert_cmpint(t.completed, == ,2);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_OK);
+    g_assert_cmpint(t.destroyed, == ,2);
+
+    /* The conference is released, and says nothing of its parties */
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(9, SLSI_CALL_RELEASED, 16));
+    g_assert_cmpint(t.disconnects, == ,3);
+    g_assert_cmpint(t.disconnect_reason, == ,BINDER_EXT_CALL_DISCONNECT_LOCAL);
+    g_assert_cmpuint(test_ncalls(&t), == ,0);
+    g_assert_cmpint(t.changed, == ,1);
+    test_cleanup(&t);
+}
+
+/* The other end of the conference ends it: the parties go, not by us */
+static
+void
+test_conf_released(
+    void)
+{
+    Test t;
+
+    test_conf_init(&t, FALSE);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(9, SLSI_CALL_RELEASED, 16));
+    g_assert_cmpint(t.disconnects, == ,3);
+    g_assert_cmpint(t.disconnect_reason, == ,
+        BINDER_EXT_CALL_DISCONNECT_REMOTE);
+    g_assert_cmpuint(test_ncalls(&t), == ,0);
+    test_cleanup(&t);
+
+    /* oFono's ReleaseAndAnswer ends the active conference as one call */
+    test_conf_init(&t, FALSE);
+    g_assert(binder_ext_call_swap(t.call, BINDER_EXT_CALL_SWAP_FLAG_HANGUP,
+        BINDER_EXT_CALL_ANSWER_NO_FLAGS, test_complete, test_destroy, &t));
+    g_assert_cmpuint(test_sent(&t, SLSI_REQ_AIMS_HANGUP, NULL)[0], == ,9);
+    test_respond(&t, SLSI_REQ_AIMS_HANGUP, 0, NULL, 0);
+    g_assert_cmpint(t.completed, == ,1);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status(9, SLSI_CALL_RELEASED, 16));
+    g_assert_cmpint(t.disconnects, == ,3);
+    g_assert_cmpint(t.disconnect_reason, == ,BINDER_EXT_CALL_DISCONNECT_LOCAL);
+    g_assert_cmpuint(test_ncalls(&t), == ,0);
+    test_cleanup(&t);
+}
+
+/* Two of three: one after the other, the conference stays */
+static
+void
+test_conf_remove_two(
+    void)
+{
+    static const TestMember one_left[] = {
+        { 5, SLSI_CALL_RELEASED, "tel:1" },
+        { 6, SLSI_CALL_ACTIVE, "tel:2" },
+        { 7, SLSI_CALL_ACTIVE, "tel:+3" }
+    };
+    Test t;
+    gsize len;
+    const guint8* d;
+
+    test_conf_init(&t, TRUE);
+    g_assert(test_call(&t, 3)->flags & BINDER_EXT_CALL_FLAG_MPTY_PARTY);
+    g_assert(test_hangup(&t, 1));
+    g_assert(test_hangup(&t, 3));
+    test_turn();
+    g_assert(!test_transport_find(t.tt, SLSI_REQ_AIMS_HANGUP));
+    g_assert_cmpuint(test_transport_count(t.tt,
+        SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER), == ,1);
+    d = test_sent(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, &len);
+    g_assert_cmpuint(d[8], == ,5);
+    g_assert_cmpuint(d[4], == ,7);
+    g_assert(!memcmp(d + 9, "5550001", 7));
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_removed, sizeof(test_conf_removed));
+    g_assert_cmpint(t.completed, == ,1);
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status_full(9, SLSI_CALL_ACTIVE, 0, one_left, 3, "", 0, FALSE));
+    g_assert_cmpuint(test_ncalls(&t), == ,3);
+
+    /* Now the second */
+    test_transport_clear(t.tt);
+    test_turn();
+    g_assert(!test_transport_find(t.tt, SLSI_REQ_AIMS_HANGUP));
+    d = test_sent(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, &len);
+    g_assert_cmpuint(d[8], == ,7);
+    g_assert_cmpuint(d[4], == ,2);
+    g_assert(!memcmp(d + 9, "+3", 2));
+    test_respond(&t, SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER, 0, NULL, 0);
+    test_indicate_data(&t, SLSI_IND_AIMS_CONF_CALL_ADD_REMOVE_USER,
+        test_conf_removed, sizeof(test_conf_removed));
+    g_assert_cmpint(t.completed, == ,2);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_OK);
+    test_cleanup(&t);
+}
+
+/* Cancelled, or the object gone, with hang-ups not begun or under way */
+static
+void
+test_conf_cancel(
+    void)
+{
+    static const TestMember gone[] = {
+        { 5, SLSI_CALL_RELEASED, "tel:1" },
+        { 6, SLSI_CALL_ACTIVE, "tel:2" },
+        { 7, SLSI_CALL_ACTIVE, "tel:+3" }
+    };
+    Test t;
+    guint id;
+
+    /* Before its turn: nothing is sent */
+    test_conf_init(&t, TRUE);
+    id = test_hangup(&t, 1);
+    g_assert(id);
+    binder_ext_call_cancel(t.call, id);
+    g_assert_cmpint(t.destroyed, == ,1);
+    test_turn();
+    g_assert(!test_transport_find(t.tt,
+        SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER));
+    g_assert_cmpint(t.completed, == ,0);
+
+    /* The one under way: the next goes */
+    g_assert(test_hangup(&t, 1));
+    id = test_hangup(&t, 2);
+    test_turn();
+    g_assert_cmpuint(test_transport_count(t.tt,
+        SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER), == ,1);
+    binder_ext_call_cancel(t.call, id - 1);
+    test_turn();
+    g_assert_cmpuint(test_transport_count(t.tt,
+        SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER), == ,2);
+    g_assert_cmpint(t.completed, == ,0);
+
+    /* A party that went by itself before its turn has nothing to do */
+    g_assert(test_hangup(&t, 1));
+    test_indicate(&t, SLSI_IND_AIMS_CALL_STATUS,
+        test_status_full(9, SLSI_CALL_ACTIVE, 0, gone, 3, "", 0, FALSE));
+    binder_ext_call_cancel(t.call, id);
+    test_turn();
+    g_assert_cmpint(t.completed, == ,1);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_OK);
+
+    /* Gone with one under way and one waiting for its turn */
+    g_assert(test_hangup(&t, 2));
+    test_turn();
+    g_assert(test_hangup(&t, 3));
+    test_cleanup(&t);
+
+    /* And with the turn still to come */
+    test_conf_init(&t, FALSE);
+    g_assert(test_hangup(&t, 1));
+    test_cleanup(&t);
+    test_turn();
+    g_assert_cmpint(t.completed, == ,0);
+    g_assert_cmpint(t.destroyed, == ,1);
+}
+
+/* The radio goes with hang-ups waiting: they fail, nothing is begun */
+static
+void
+test_conf_gone(
+    void)
+{
+    static const guint8 unavailable[] = { 1, 0, 0, 0 };
+    Test t;
+
+    test_conf_init(&t, TRUE);
+    g_assert(test_hangup(&t, 1));
+    g_assert(test_hangup(&t, 2));
+    test_turn();
+    g_assert(test_hangup(&t, 3));
+    test_indicate_data(&t, SLSI_IND_RADIO_STATE_CHANGED, unavailable,
+        sizeof(unavailable));
+    g_assert_cmpint(t.completed, == ,3);
+    g_assert_cmpint(t.result, == ,BINDER_EXT_CALL_RESULT_ERROR);
+    g_assert_cmpuint(test_ncalls(&t), == ,0);
+    test_turn();
+    g_assert_cmpuint(test_transport_count(t.tt,
+        SLSI_REQ_AIMS_CONF_CALL_ADD_REMOVE_USER), == ,1);
+    test_cleanup(&t);
+}
+
 static
 void
 test_dtmf(
@@ -1489,7 +2157,7 @@ test_dtmf(
     d = test_sent(&t, SLSI_REQ_AIMS_SEND_DTMF, &len);
     g_assert_cmpuint(len, == ,3);
     g_assert_cmpuint(d[0], == ,5);
-    g_assert_cmpuint(d[1], == ,2);
+    g_assert_cmpuint(d[1], == ,0); /* one whole tone */
     g_assert_cmpuint(d[2], == ,'1');
     test_respond(&t, SLSI_REQ_AIMS_SEND_DTMF, 0, NULL, 0);
     d = test_sent(&t, SLSI_REQ_AIMS_SEND_DTMF, &len);
@@ -1891,6 +2559,18 @@ main(
     g_test_add_func(TEST_("waiting"), test_waiting);
     g_test_add_func(TEST_("swap"), test_swap);
     g_test_add_func(TEST_("conference"), test_conference);
+    g_test_add_func(TEST_("msg_conf_remove"), test_msg_conf_remove);
+    g_test_add_func(TEST_("conf_remove"), test_conf_remove);
+    g_test_add_func(TEST_("conf_remove_fail"), test_conf_remove_fail);
+    g_test_add_func(TEST_("conf_remove_two"), test_conf_remove_two);
+    g_test_add_func(TEST_("conf_hangup_all"), test_conf_hangup_all);
+    g_test_add_func(TEST_("conf_released"), test_conf_released);
+    g_test_add_func(TEST_("conf_cancel"), test_conf_cancel);
+    g_test_add_func(TEST_("conf_gone"), test_conf_gone);
+    g_test_add_func(TEST_("ussd_status"), test_ussd_status);
+    g_test_add_func(TEST_("conf_hold"), test_conf_hold);
+    g_test_add_func(TEST_("conf_add"), test_conf_add);
+    g_test_add_func(TEST_("conf_add_fail"), test_conf_add_fail);
     g_test_add_func(TEST_("dtmf"), test_dtmf);
     g_test_add_func(TEST_("transfer"), test_transfer);
     g_test_add_func(TEST_("deflect"), test_deflect);

@@ -97,6 +97,30 @@ test_menu_minimal_empty(
 
 static
 void
+test_throttled(
+    void)
+{
+    /* 0x1_0000_ea60 ms, the IMS APN and one more, cid 5 */
+    static const guint8 ind[] = {
+        0x60, 0xea, 0x00, 0x00,  0x01, 0x00, 0x00, 0x00,
+        0x41, 0x00, 0x00, 0x00,  0x05, 0x00, 0x00, 0x00,  0x77
+    };
+    guint64 ms = 0;
+    guint apn = 0, cid = 0;
+
+    g_assert(slsi_ims_msg_parse_throttled_ind(ind, sizeof(ind), &ms, &apn,
+        &cid));
+    g_assert(ms == G_GUINT64_CONSTANT(0x10000ea60));
+    g_assert_cmpuint(apn, == ,0x41);
+    g_assert(apn & SLSI_APN_TYPE_IMS);
+    g_assert_cmpuint(cid, == ,5);
+    g_assert(slsi_ims_msg_parse_throttled_ind(ind, 16, &ms, &apn, &cid));
+    g_assert(!slsi_ims_msg_parse_throttled_ind(ind, 15, &ms, &apn, &cid));
+    g_assert(!slsi_ims_msg_parse_throttled_ind(ind, 0, &ms, &apn, &cid));
+}
+
+static
+void
 test_menu_stock(
     void)
 {
@@ -116,7 +140,11 @@ test_menu_stock(
     static const guint8 tail[] = {
         0x07, 0x02, 'G', ' ', 'P', '#', '#',    /* 519 as it is */
         0x14, 0x04, 0x01, 0x00, 0x00, 0x00,     /* 1044: 1 */
-        0x15, 0x04, 0x00, 0x00, 0x00, 0x00      /* 1045: 0 */
+        0x15, 0x04, 0x00, 0x00, 0x00, 0x00,     /* 1045: 0 */
+        0x38, 0x04, 0x00, 0x00, 0x00, 0x00,     /* 1080: 0 */
+        0x39, 0x04, 0x00, 0x00, 0x00, 0x00,     /* 1081: 0 */
+        0x3a, 0x04, 0x00, 0x00, 0x00, 0x00,     /* 1082: 0 */
+        0x3c, 0x04, 0x00, 0x00, 0x00, 0x00      /* 1084: 0 */
     };
     SlsiImsConfig config;
     GBytes* b;
@@ -397,5 +425,6 @@ main(
     g_test_add_func(TEST_("small"), test_small);
     g_test_add_func(TEST_("support_service"), test_support_service);
     g_test_add_func(TEST_("registration"), test_registration);
+    g_test_add_func(TEST_("throttled"), test_throttled);
     return g_test_run();
 }

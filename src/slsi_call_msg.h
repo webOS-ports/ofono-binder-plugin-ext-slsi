@@ -32,6 +32,7 @@
 
 /* Call types (DialCallType) */
 #define SLSI_CALL_TYPE_VOICE 1
+#define SLSI_CALL_TYPE_USSD 16      /* a USSD session over IMS */
 
 /* AIMS_DIAL clir */
 #define SLSI_CLIR_DEFAULT 0
@@ -75,6 +76,22 @@ GBytes* slsi_call_msg_dtmf(guint call_id, char digit);
 GBytes* slsi_call_msg_frame_time(guint64 now_ms);
 GBytes* slsi_call_msg_media_state(SLSI_PROTOCOL protocol, guint call_id);
 GBytes* slsi_call_msg_deflect(guint call_id, const char* number);
+
+/* AIMS_CONF_CALL_ADD_REMOVE_USER: call_id leaves the conference conf_id.
+ * Its AIMS_CONF_CALL_ADD_REMOVE_USER indication reads as AIMS_CALL_MANAGE's
+ * (slsi_call_msg_parse_manage_ind), with the operation for ss_type. */
+/* AIMS_SEND_DTMF: one whole tone, or one that goes on until it's stopped */
+#define SLSI_DTMF_SEND          0
+#define SLSI_DTMF_START         1
+#define SLSI_DTMF_STOP          2
+
+#define SLSI_CONF_USER_ADD      0
+#define SLSI_CONF_USER_REMOVE   1
+#define SLSI_CONF_USER_NUMBER_MAX 513
+GBytes* slsi_call_msg_conf_add(guint conf_id, guint call_id,
+    const char* number);
+GBytes* slsi_call_msg_conf_remove(guint conf_id, guint call_id,
+    const char* number);
 
 /* CALL_TRANSFER, consultative: call_id goes to target_id's other end */
 #define SLSI_TRANSFER_CONSULTATIVE 4

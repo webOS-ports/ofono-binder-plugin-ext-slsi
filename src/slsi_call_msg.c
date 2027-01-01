@@ -123,10 +123,13 @@ slsi_call_msg_dtmf(
 {
     SlsiWriter w;
 
-    /* RilReqSendDtmf: call_id, dtmf_type (always 2), the ASCII digit */
+    /*
+     * RilReqSendDtmf: call_id, dtmf_type, the ASCII digit. A stop with
+     * nothing started is refused (status 1).
+     */
     slsi_writer_init(&w);
     slsi_writer_u8(&w, call_id);
-    slsi_writer_u8(&w, 2);
+    slsi_writer_u8(&w, SLSI_DTMF_SEND);
     slsi_writer_u8(&w, (guint8)digit);
     return slsi_call_msg_take(&w);
 }
@@ -182,6 +185,53 @@ slsi_call_msg_deflect(
     slsi_writer_bytes(&w, number, n);
     slsi_writer_zeros(&w, SLSI_CALL_DEFLECT_MAX - n);
     return slsi_call_msg_take(&w);
+}
+
+static
+GBytes*
+slsi_call_msg_conf_user(
+    guint op,
+    guint conf_id,
+    guint call_id,
+    const char* number)
+{
+    const gsize n = number ? MIN(strlen(number),
+        SLSI_CONF_USER_NUMBER_MAX) : 0;
+    SlsiWriter w;
+
+    /*
+     * RilReqConfCallAddRemoveUser: operation, conf_call_id, the number of
+     * participants, then for each: number_len, call_id, number[513].
+     * Shannon's service adds and removes one at a time.
+     */
+    slsi_writer_init(&w);
+    slsi_writer_u8(&w, op);
+    slsi_writer_u8(&w, conf_id);
+    slsi_writer_u16(&w, 1);
+    slsi_writer_u32(&w, (guint32)n);
+    slsi_writer_u8(&w, call_id);
+    slsi_writer_fixed_str(&w, number, SLSI_CONF_USER_NUMBER_MAX);
+    return slsi_call_msg_take(&w);
+}
+
+GBytes*
+slsi_call_msg_conf_add(
+    guint conf_id,
+    guint call_id,
+    const char* number)
+{
+    return slsi_call_msg_conf_user(SLSI_CONF_USER_ADD, conf_id, call_id,
+        number);
+}
+
+GBytes*
+slsi_call_msg_conf_remove(
+    guint conf_id,
+    guint call_id,
+    const char* number)
+{
+    return slsi_call_msg_conf_user(SLSI_CONF_USER_REMOVE, conf_id, call_id,
+        number);
 }
 
 GBytes*

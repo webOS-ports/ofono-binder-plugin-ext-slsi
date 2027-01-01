@@ -23,8 +23,9 @@ Registration (slsi_ims.c)
   and reports the modem's registration state.
 
 Calls (slsi_ims_call.c)
-  Dial, answer, reject, hang up, hold, resume, swap, conference (merge),
-  DTMF, consultative transfer and deflection. Speech goes between the
+  Dial, answer, reject, hang up, hold, resume, swap, conference (merge,
+  adding a call, hold, hanging up one party or all of it), DTMF, consultative transfer and
+  deflection. Speech goes between the
   modem and the audio DSP, as for a CS call. Emergency numbers, and any
   call for a minute after the network asks for CS fallback, are left to
   the plugin's IRadio path. After an SRVCC the calls go to IRadio.
@@ -47,6 +48,10 @@ VoWiFi (slsi_ims.c, slsi_wifi.c)
   hands it over to Wi-Fi, asking the ePDG for the LTE addresses
   (/run/luneos-vowifi/handover, AIMS_HO_TO_WIFI_READY); voice over PS
   coming back hands it back to LTE. Untested on a phone.
+  With two SIMs there is still one tunnel, made with one SIM's identity:
+  luneos-vowifi names that SIM's modem in /run/luneos-vowifi/modem, and
+  only its slot uses the tunnel and writes the hold and handover files.
+  The other SIM's IMS goes over LTE, or not at all.
 
 Configuration
 -------------
